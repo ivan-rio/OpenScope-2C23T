@@ -86,7 +86,7 @@ LDFLAGS := \
 	-Wl,--gc-sections \
 	-Wl,-Map,$(BUILD)/$(PROJECT).map
 
-SRCS := src/startup.c src/board.c src/display.c src/font.c src/dmm.c src/dmm_text.c src/dmm_stats.c src/battery_calc.c src/hold_confirm.c src/ui_text.c src/ui_status.c src/scope_overlay.c src/settings.c src/fpga.c src/scope.c src/siggen.c src/fw_update.c src/screenshot.c src/w25q.c src/usb_msc.c src/bootloader.c src/ui.c src/main.c src/fft.c src/arb_csv.c src/gfx.c src/ui_fonts.c
+SRCS := src/startup.c src/board.c src/display.c src/font.c src/dmm.c src/dmm_text.c src/dmm_stats.c src/battery_calc.c src/hold_confirm.c src/ui_text.c src/ui_status.c src/scope_overlay.c src/settings.c src/fpga.c src/scope.c src/siggen.c src/fw_update.c src/screenshot.c src/w25q.c src/usb_msc.c src/remote.c src/debuglog.c src/bootloader.c src/ui.c src/main.c src/fft.c src/arb_csv.c src/gfx.c src/ui_fonts.c
 ifeq ($(HW_TARGET_HW40),1)
 FPGA_IMAGE := src/fpga_bitstream_hw4.c
 else
@@ -118,6 +118,7 @@ HOST_TEST_BINS := $(BUILD_ROOT)/tests/bootloader-old $(BUILD_ROOT)/tests/bootloa
                   $(BUILD_ROOT)/tests/w25q-old $(BUILD_ROOT)/tests/w25q-hw4 \
                   $(BUILD_ROOT)/tests/arb_csv \
                   $(BUILD_ROOT)/tests/dmm_stats \
+                  $(BUILD_ROOT)/tests/remote \
                   $(BUILD_ROOT)/tests/battery_calc $(BUILD_ROOT)/tests/hold_confirm \
                   $(BUILD_ROOT)/tests/scope_overlay
 
@@ -179,6 +180,7 @@ test: $(HOST_TEST_BINS) $(BUILD_ROOT)/tests/ring-trigger $(BUILD_ROOT)/tests/fpg
 	$(BUILD_ROOT)/tests/w25q-hw4
 	$(BUILD_ROOT)/tests/arb_csv
 	$(BUILD_ROOT)/tests/dmm_stats
+	$(BUILD_ROOT)/tests/remote
 	$(BUILD_ROOT)/tests/battery_calc
 	$(BUILD_ROOT)/tests/hold_confirm
 	$(BUILD_ROOT)/tests/scope_overlay
@@ -238,6 +240,10 @@ $(BUILD_ROOT)/tests/scope_overlay: tests/scope_overlay.c src/scope_overlay.c src
 $(BUILD_ROOT)/tests/battery_calc: tests/battery_calc.c src/battery_calc.c src/battery_calc.h
 	@mkdir -p $(dir $@)
 	$(CLANG) $(HOST_TEST_FLAGS) $< $(HOST_TEST_LINK) -o $@
+
+$(BUILD_ROOT)/tests/remote: tests/remote.c src/remote.c src/remote.h src/debuglog.c src/debuglog.h src/ui.h src/usb_msc.h
+	@mkdir -p $(dir $@)
+	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=1 $< -o $@
 
 $(BUILD_ROOT)/tests/dmm_stats: tests/dmm_stats.c src/dmm_stats.c src/dmm_stats.h
 	@mkdir -p $(dir $@)

@@ -48,12 +48,15 @@ enum {
     SETTINGS_STATE_BIAS_SOURCE = 0xE2u, // E1 is the legacy DMM record.
     SETTINGS_GAIN_FIRST = 0xE3u,
     SETTINGS_GAIN_WORDS = HW_TARGET_HW40 ? 8u : 0u,
+    // After the HW4.0 gain words (E3..EA). Older builds skip the unknown type.
+    SETTINGS_STATE_USB = 0xEBu,
     SETTINGS_SCOPE_BIAS_DEFAULT = 1861u,
     SETTINGS_SCOPE_BIAS_RATE_DEFAULT = 505u,
     SETTINGS_SCOPE_CAL_WORDS = SETTINGS_SCOPE_CHANNEL_COUNT * SETTINGS_SCOPE_RANGE_COUNT * 2,
     SETTINGS_STATE_WORDS = SETTINGS_STATE_SIGGEN_SWEEP_STOP_HI -
                            SETTINGS_STATE_SCOPE_CORE + 1u,
-    SETTINGS_WRITE_BYTES = 4u * (2u + SETTINGS_SCOPE_CAL_WORDS + SETTINGS_STATE_WORDS + SETTINGS_GAIN_WORDS),
+    SETTINGS_WRITE_BYTES = 4u * (2u + SETTINGS_SCOPE_CAL_WORDS + SETTINGS_STATE_WORDS + SETTINGS_GAIN_WORDS +
+                                 1u /* SETTINGS_STATE_USB */),
     FLASH_BANK2_BASE = 0x08080000u,
     FLASH_STS_BSY = 1u << 0,
     FLASH_STS_PGERR = 1u << 2,
@@ -93,6 +96,7 @@ static void settings_defaults(settings_state_t *settings, uint8_t bias_source) {
     settings->startup_screen = SETTINGS_START_DMM;
     settings->last_screen = 0;
     settings->sleep_enabled = 0;
+    settings->usb_mode = 0;
     settings->scope_timebase = SETTINGS_SCOPE_TIMEBASE_DEFAULT;
     settings->scope_display = 0;
     settings->scope_cursor_mode = 0;
@@ -148,6 +152,7 @@ static void settings_copy(settings_state_t *dst, const settings_state_t *src) {
     dst->startup_screen = src->startup_screen;
     dst->last_screen = src->last_screen;
     dst->sleep_enabled = src->sleep_enabled;
+    dst->usb_mode = src->usb_mode;
     dst->scope_timebase = src->scope_timebase;
     dst->scope_display = src->scope_display;
     dst->scope_cursor_mode = src->scope_cursor_mode;
@@ -211,6 +216,7 @@ static uint8_t settings_equal(const settings_state_t *a, const settings_state_t 
         a->startup_screen != b->startup_screen ||
         a->last_screen != b->last_screen ||
         a->sleep_enabled != b->sleep_enabled ||
+        a->usb_mode != b->usb_mode ||
         a->scope_timebase != b->scope_timebase ||
         a->scope_display != b->scope_display ||
         a->scope_cursor_mode != b->scope_cursor_mode ||
@@ -290,6 +296,9 @@ static void settings_clamp(settings_state_t *settings) {
     }
     if (settings->sleep_enabled >= SETTINGS_SLEEP_COUNT) {
         settings->sleep_enabled = 0;
+    }
+    if (settings->usb_mode >= SETTINGS_USB_COUNT) {
+        settings->usb_mode = 0;
     }
     if (settings->scope_timebase >= SETTINGS_SCOPE_TIMEBASE_COUNT) {
         settings->scope_timebase = SETTINGS_SCOPE_TIMEBASE_DEFAULT;
@@ -630,6 +639,8 @@ static uint8_t settings_state_record_valid(uint32_t record, settings_state_t *se
         settings->siggen_sweep_stop_hz = (settings->siggen_sweep_stop_hz & 0xFFFF0000u) | payload;
     } else if (type == SETTINGS_STATE_SIGGEN_SWEEP_STOP_HI) {
         settings->siggen_sweep_stop_hz = (settings->siggen_sweep_stop_hz & 0x0000FFFFu) | ((uint32_t)payload << 16);
+    } else if (type == SETTINGS_STATE_USB && payload < SETTINGS_USB_COUNT) {
+        settings->usb_mode = (uint8_t)payload;
     } else if (type == SETTINGS_STATE_BIAS_SOURCE && payload < (HW_TARGET_HW40 ? 256u : 16u)) {
         settings->scope_bias_source[0] = payload & 3u;
         settings->scope_bias_source[1] = (payload >> 2) & 3u;
@@ -775,6 +786,8 @@ static void settings_write_state_records(uint32_t *addr, const settings_state_t 
 #endif
     flash_program_word(*addr, settings_state_record(SETTINGS_STATE_BIAS_SOURCE, payload));
     *addr += 4u;
+    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_USB, settings->usb_mode));
+    *addr += 4u;
 }
 
 static uint8_t settings_legacy_record_valid(uint32_t record, uint8_t *mode) {
@@ -902,6 +915,11 @@ static void settings_ensure_loaded(void) {
     if (!settings_loaded) {
         (void)settings_load(0);
     }
+}
+
+uint8_t settings_usb_mode(void) {
+    settings_ensure_loaded();
+    return settings_pending.usb_mode;
 }
 
 static volatile uint32_t *flash_sts_reg(uint32_t addr) {

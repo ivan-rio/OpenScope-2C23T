@@ -1,0 +1,10 @@
+# runtime output of the client and scripts
+журнали/
+openscope_link.log
+__pycache__/
+*.pyc
+# user recipes (presets/*.json except the library)
+presets/*.json
+!presets/бібліотека.json
+# optional local fonts
+fonts/

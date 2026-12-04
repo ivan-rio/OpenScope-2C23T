@@ -1,5 +1,6 @@
 // Host regression test: include the UI implementation to exercise its static helpers.
 #include "../src/ui.c"
+void dlog(uint8_t type, uint32_t data) { (void)type; (void)data; }
 
 #include <assert.h>
 #include <math.h>

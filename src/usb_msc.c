@@ -5,6 +5,7 @@
 #include "bootloader.h"
 #include "fw_update.h"
 #include "hw.h"
+#include "remote.h"
 #include "screenshot.h"
 #include "stock_logo.h"
 #include "ui.h"
@@ -30,6 +31,8 @@ enum {
     USB_ISTR_RESET = 0x0400,
     USB_ISTR_SUSP = 0x0800,
     USB_ISTR_WKUP = 0x1000,
+    USB_ISTR_ERR = 0x2000,
+    USB_ISTR_PMAOVR = 0x4000,
 
     USB_CNTR_FRES = 0x0001,
     USB_CNTR_PDWN = 0x0002,
@@ -90,31 +93,69 @@ enum MscState {
     MSC_DISCARD_OUT_DATA,
 };
 
-static const uint8_t usb_device_desc[] = {
-    18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, USB_EP0_SIZE,
-    0x3C, 0x2E, 0x20, 0x57, 0x00, 0x02, 1, 2, 3, 1,
+// Settings -> USB: what the device shows the host. Each mode has its own PID
+// so Windows does not reuse a driver binding made for another interface set.
+//   0 DISK+COM  composite, MSC on interface 0, CDC on 1 and 2 (PID 5720)
+//   1 COM       CDC only, interfaces 0 and 1 (PID 5722)
+//   2 DISK      MSC only (PID 5723)
+static uint8_t usb_mode;
+
+#define USB_DEVICE_DESC(cls, sub, proto, pid_lo) \
+    18, 1, 0x00, 0x02, (cls), (sub), (proto), USB_EP0_SIZE, \
+    0x3C, 0x2E, (pid_lo), 0x57, 0x00, 0x02, 1, 2, 3, 1
+
+static const uint8_t usb_device_desc[USB_MODE_COUNT][18] = {
+    {USB_DEVICE_DESC(0xEF, 0x02, 0x01, 0x20)},
+    {USB_DEVICE_DESC(0x02, 0x00, 0x00, 0x22)},
+    {USB_DEVICE_DESC(0x00, 0x00, 0x00, 0x23)},
 };
 
-static const uint8_t usb_config_desc[] = {
+#define USB_MSC_INTERFACE \
+    9, 4, 0, 0, 2, 0x08, 0x06, 0x50, 0, \
+    7, 5, 0x81, 0x02, USB_EP1_SIZE, 0, 0, \
+    7, 5, 0x01, 0x02, USB_EP1_SIZE, 0, 0
+
+#define USB_CDC_INTERFACES(comm, data) \
+    9, 4, (comm), 0, 1, 0x02, 0x02, 0x01, 0, \
+    5, 0x24, 0x00, 0x10, 0x01, \
+    5, 0x24, 0x01, 0x00, (data), \
+    4, 0x24, 0x02, 0x02, \
+    5, 0x24, 0x06, (comm), (data), \
+    7, 5, 0x82, 0x03, USB_EP2_SIZE, 0, 16, \
+    9, 4, (data), 0, 2, 0x0A, 0x00, 0x00, 0, \
+    7, 5, 0x83, 0x02, USB_EP3_SIZE, 0, 0, \
+    7, 5, 0x03, 0x02, USB_EP3_SIZE, 0, 0
+
+static const uint8_t usb_config_desc_combo[] = {
     9, 2, 98, 0, 3, 1, 0, 0x80, 50,
-    9, 4, 0, 0, 2, 0x08, 0x06, 0x50, 0,
-    7, 5, 0x81, 0x02, USB_EP1_SIZE, 0, 0,
-    7, 5, 0x01, 0x02, USB_EP1_SIZE, 0, 0,
+    USB_MSC_INTERFACE,
     8, 0x0B, 1, 2, 0x02, 0x02, 0x01, 0,
-    9, 4, 1, 0, 1, 0x02, 0x02, 0x01, 0,
-    5, 0x24, 0x00, 0x10, 0x01,
-    5, 0x24, 0x01, 0x00, 2,
-    4, 0x24, 0x02, 0x02,
-    5, 0x24, 0x06, 1, 2,
-    7, 5, 0x82, 0x03, USB_EP2_SIZE, 0, 16,
-    9, 4, 2, 0, 2, 0x0A, 0x00, 0x00, 0,
-    7, 5, 0x83, 0x02, USB_EP3_SIZE, 0, 0,
-    7, 5, 0x03, 0x02, USB_EP3_SIZE, 0, 0,
+    USB_CDC_INTERFACES(1, 2),
+};
+static const uint8_t usb_config_desc_com[] = {
+    9, 2, 67, 0, 2, 1, 0, 0x80, 50,
+    USB_CDC_INTERFACES(0, 1),
+};
+static const uint8_t usb_config_desc_disk[] = {
+    9, 2, 32, 0, 1, 1, 0, 0x80, 50,
+    USB_MSC_INTERFACE,
+};
+_Static_assert(sizeof(usb_config_desc_combo) == 98, "combo config length");
+_Static_assert(sizeof(usb_config_desc_com) == 67, "COM config length");
+_Static_assert(sizeof(usb_config_desc_disk) == 32, "disk config length");
+
+static const uint8_t *const usb_config_desc[USB_MODE_COUNT] = {
+    usb_config_desc_combo, usb_config_desc_com, usb_config_desc_disk,
+};
+static const uint8_t usb_config_desc_len[USB_MODE_COUNT] = {
+    sizeof(usb_config_desc_combo), sizeof(usb_config_desc_com), sizeof(usb_config_desc_disk),
 };
 
 static const uint8_t usb_lang_desc[] = {4, 3, 0x09, 0x04};
 static const char usb_manufacturer[] = "F2C23T";
-static const char usb_product[] = "Runtime Storage";
+static const char *const usb_product[USB_MODE_COUNT] = {
+    "Runtime Storage", "OpenScope COM", "Runtime Storage",
+};
 static const char usb_serial[] = "0001";
 
 static volatile enum UsbEp0State ep0_state;
@@ -408,7 +449,7 @@ static uint16_t make_string_desc(uint8_t index) {
     if (index == 1) {
         s = usb_manufacturer;
     } else if (index == 2) {
-        s = usb_product;
+        s = usb_product[usb_mode];
     } else if (index == 3) {
         s = usb_serial;
     } else {
@@ -2264,8 +2305,24 @@ static uint8_t cdc_tx_buf[CDC_TX_BUF_SIZE];
 static volatile uint16_t cdc_tx_head;
 static volatile uint16_t cdc_tx_tail;
 static volatile uint8_t cdc_tx_busy;
-static uint8_t cdc_rx_command[32];
+// One OUT packet at a time: the endpoint stays NAKed until the main loop has
+// taken it, so packet boundaries survive and nothing is dropped.
+static uint8_t cdc_rx_command[USB_EP3_SIZE + 1];
 static volatile uint8_t cdc_rx_pending;
+static volatile uint8_t cdc_rx_len;
+// Lines are assembled here; long commands (pc-client SCOPECFG, GEN) span packets.
+enum { CDC_LINE_SIZE = 256 };
+static char cdc_line[CDC_LINE_SIZE];
+static uint16_t cdc_line_len;
+static uint8_t cdc_line_overflow;
+// Periodic $DMM/$SCOPE/$WAVE telemetry. A host may mute it; closing the port
+// (DTR low) or a bus reset turns it back on for the next program.
+static volatile uint8_t cdc_stream_on = 1;
+enum {
+    DIAG_RESET, DIAG_DTR_LOW, DIAG_DTR_HIGH, DIAG_SUSPEND, DIAG_WAKEUP,
+    DIAG_WRITE_TIMEOUT, DIAG_DROPPED, DIAG_RX_OVERFLOW, DIAG_USB_ERROR,
+};
+static volatile uint16_t usb_diag[USB_DIAG_COUNT];
 
 static uint32_t cdc_pause_usb_irq(void) {
     uint32_t enabled = REG32(NVIC_ISER0) & USB_IRQ_MASK;
@@ -2603,12 +2660,41 @@ static void handle_cdc_rx_command(const char *cmd) {
     }
 }
 
+// Runs one received line. Matching is case-insensitive: every command word is
+// upper case and no argument depends on case.
+static void cdc_line_end(void) {
+    uint8_t overflow = cdc_line_overflow;
+    uint16_t n = cdc_line_len;
+
+    cdc_line_len = 0;
+    cdc_line_overflow = 0;
+    if (!n && !overflow) {
+        return;
+    }
+    if (overflow) {
+        ++usb_diag[DIAG_RX_OVERFLOW];
+        remote_line_too_long();
+        return;
+    }
+    cdc_line[n] = 0;
+    for (uint16_t i = 0; i < n; ++i) {
+        if (cdc_line[i] >= 'a' && cdc_line[i] <= 'z') {
+            cdc_line[i] = (char)(cdc_line[i] - 'a' + 'A');
+        }
+    }
+    // The pc-client protocol first; what it does not know is a CDC command.
+    if (!remote_execute(cdc_line)) {
+        handle_cdc_rx_command(cdc_line);
+    }
+}
+
 // Keep OUT NAKed until the main loop can run the command outside the IRQ.
 static void cdc_receive_command(void) {
     uint16_t len = pma_get_rx_count(3);
-    if (usb_configured && !cdc_rx_pending && len && len < sizeof(cdc_rx_command)) {
+    if (usb_configured && !cdc_rx_pending && len && len <= USB_EP3_SIZE) {
         pma_read(USB_EP3_RX, cdc_rx_command, len);
         cdc_rx_command[len] = 0;
+        cdc_rx_len = (uint8_t)len;
         cdc_rx_pending = 1;
     }
     ep_clear_rx_ctr(3);
@@ -2620,16 +2706,35 @@ static void cdc_poll_command(void) {
         return;
     }
     uint8_t command[sizeof(cdc_rx_command)];
+    uint8_t len = 0;
     uint32_t irq = cdc_pause_usb_irq();
     uint8_t pending = cdc_rx_pending && usb_configured;
     if (pending) {
-        buf_copy(command, cdc_rx_command, sizeof(command));
+        len = cdc_rx_len;
+        buf_copy(command, cdc_rx_command, len);
         cdc_rx_pending = 0;
         ep_set_rx_stat(3, USB_STAT_VALID);
     }
     cdc_restore_usb_irq(irq);
-    if (pending) {
-        handle_cdc_rx_command((const char *)command);
+    if (!pending) {
+        cdc_line_len = 0;
+        cdc_line_overflow = 0;
+        return;
+    }
+    // A line ends at CR or LF. A short packet also ends one, so a host that
+    // writes a bare command with no line ending in one go still gets it run.
+    for (uint8_t i = 0; i < len; ++i) {
+        char c = (char)command[i];
+        if (c == '\r' || c == '\n') {
+            cdc_line_end();
+        } else if (cdc_line_len < CDC_LINE_SIZE - 1u) {
+            cdc_line[cdc_line_len++] = c;
+        } else {
+            cdc_line_overflow = 1;
+        }
+    }
+    if (len < USB_EP3_SIZE) {
+        cdc_line_end();
     }
 }
 
@@ -2661,7 +2766,7 @@ static void cdc_tx_complete(void) {
 
 void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) {
     if (!usb_cdc_is_configured()) {
-        return;
+        return; // no host: nothing is lost
     }
     uint32_t irq = cdc_pause_usb_irq();
     uint16_t free_bytes = (uint16_t)((cdc_tx_tail - cdc_tx_head - 1u) & (CDC_TX_BUF_SIZE - 1u));
@@ -2672,11 +2777,134 @@ void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) {
             cdc_tx_head = (uint16_t)((cdc_tx_head + 1u) % CDC_TX_BUF_SIZE);
         }
         cdc_pump_tx();
+    } else {
+        ++usb_diag[DIAG_DROPPED];
     }
     cdc_restore_usb_irq(irq);
 }
 
+// Queues all of len bytes, waiting while the ring is full. Gives up when the
+// host has read nothing for timeout_ms or the link is gone. For replies that
+// are larger than the ring (screen and capture dumps); runs in the main loop.
+uint8_t usb_cdc_write(const uint8_t *data, uint32_t len, uint16_t timeout_ms) {
+    uint32_t last_progress = board_millis();
+
+    while (len) {
+        if (!usb_cdc_is_configured()) {
+            return 0;
+        }
+        uint32_t irq = cdc_pause_usb_irq();
+        uint16_t free_bytes = (uint16_t)((cdc_tx_tail - cdc_tx_head - 1u) & (CDC_TX_BUF_SIZE - 1u));
+        uint16_t n = len < free_bytes ? (uint16_t)len : free_bytes;
+        for (uint16_t i = 0; i < n; ++i) {
+            cdc_tx_buf[cdc_tx_head] = data[i];
+            cdc_tx_head = (uint16_t)((cdc_tx_head + 1u) % CDC_TX_BUF_SIZE);
+        }
+        cdc_pump_tx();
+        cdc_restore_usb_irq(irq);
+        if (n) {
+            data += n;
+            len -= n;
+            last_progress = board_millis();
+        } else if ((uint32_t)(board_millis() - last_progress) >= timeout_ms) {
+            ++usb_diag[DIAG_WRITE_TIMEOUT];
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void usb_diag_counters(uint16_t out[USB_DIAG_COUNT]) {
+    for (uint8_t i = 0; i < USB_DIAG_COUNT; ++i) {
+        out[i] = usb_diag[i];
+    }
+}
+
+static uint16_t loop_last_frame;
+static uint8_t loop_frame_valid;
+static uint32_t loop_sum_ms;
+static uint32_t loop_count;
+static uint16_t loop_max_ms;
+
+static uint16_t usb_frame_number(void) {
+    return (uint16_t)(USB_FNR & 0x07FFu);
+}
+
+void usb_diag_loop_mark(void) {
+    uint16_t fn;
+
+    if (!usb_ready) {
+        loop_frame_valid = 0;
+        return;
+    }
+    fn = usb_frame_number();
+    if (loop_frame_valid) {
+        uint16_t d = (uint16_t)((fn - loop_last_frame) & 0x07FFu);
+        loop_sum_ms += d;
+        ++loop_count;
+        if (d > loop_max_ms) {
+            loop_max_ms = d;
+        }
+    }
+    loop_last_frame = fn;
+    loop_frame_valid = 1;
+}
+
+// Waits until the frame number differs from `from`; 0 if no SOF arrives.
+static uint8_t usb_frame_wait_change(uint16_t from, uint16_t *now) {
+    uint32_t start = board_millis();
+
+    while ((*now = usb_frame_number()) == from) {
+        if ((uint32_t)(board_millis() - start) > 20u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void usb_diag_timing(usb_timing_t *out) {
+    uint16_t fn;
+
+    out->cpu_khz = 0;
+    out->delay1_us = 0;
+    if (usb_ready && !usb_suspended && usb_frame_wait_change(usb_frame_number(), &fn)) {
+        uint16_t target = (uint16_t)((fn + 8u) & 0x07FFu);
+        uint32_t t0 = board_cycle_counter_read();
+        uint32_t start = board_millis();
+
+        while (usb_frame_number() != target && (uint32_t)(board_millis() - start) <= 30u) {
+        }
+        if (usb_frame_number() == target) {
+            out->cpu_khz = (board_cycle_counter_read() - t0) / 8u;
+        }
+    }
+    if (out->cpu_khz) {
+        uint32_t t0 = board_cycle_counter_read();
+        delay_ms(4);
+        // cycles / kHz = ms; a quarter of that, in microseconds.
+        out->delay1_us = (board_cycle_counter_read() - t0) * 250u / out->cpu_khz;
+    }
+    out->loop_avg_x10 = loop_count ? (uint16_t)((loop_sum_ms * 10u + loop_count / 2u) / loop_count) : 0u;
+    out->loop_max_ms = loop_max_ms;
+    out->loops = loop_count;
+    loop_sum_ms = 0;
+    loop_count = 0;
+    loop_max_ms = 0;
+    loop_frame_valid = 0;
+}
+
+void usb_cdc_set_stream(uint8_t on) {
+    cdc_stream_on = on ? 1u : 0u;
+}
+
+uint8_t usb_cdc_stream_enabled(void) {
+    return cdc_stream_on;
+}
+
 void usb_cdc_send_dmm(const char *mode, const char *val, const char *unit, uint8_t valid) {
+    if (!cdc_stream_on) {
+        return;
+    }
     char buf[64];
     uint16_t pos = 0;
     const char *prefix = "$DMM,";
@@ -2697,7 +2925,7 @@ void usb_cdc_send_dmm(const char *mode, const char *val, const char *unit, uint8
 }
 
 uint8_t usb_cdc_is_configured(void) {
-    return usb_configured && !usb_suspended;
+    return usb_configured && !usb_suspended && usb_mode != USB_MODE_DISK;
 }
 
 
@@ -2728,6 +2956,12 @@ static void usb_handle_setup(const uint8_t *setup) {
             static const uint8_t line_coding[7] = { 0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08 };
             ep0_send(line_coding, 7, len);
         } else if (req == 0x22 || req == 0x23) {
+            if (req == 0x22) {
+                ++usb_diag[(value & 1u) ? DIAG_DTR_HIGH : DIAG_DTR_LOW];
+                if (!(value & 1u)) {
+                    cdc_stream_on = 1; // port closed: the next program gets the stream
+                }
+            }
             ep0_send_zlp();
         } else {
             ep0_stall();
@@ -2744,9 +2978,9 @@ static void usb_handle_setup(const uint8_t *setup) {
     switch (req) {
     case 0x06:
         if ((value >> 8) == 1u) {
-            ep0_send(usb_device_desc, sizeof(usb_device_desc), len);
+            ep0_send(usb_device_desc[usb_mode], sizeof(usb_device_desc[0]), len);
         } else if ((value >> 8) == 2u) {
-            ep0_send(usb_config_desc, sizeof(usb_config_desc), len);
+            ep0_send(usb_config_desc[usb_mode], usb_config_desc_len[usb_mode], len);
         } else if ((value >> 8) == 3u) {
             n = make_string_desc((uint8_t)value);
             if (n) {
@@ -2883,6 +3117,7 @@ static void usb_reset_core(void) {
     cdc_tx_tail = 0;
     cdc_tx_busy = 0;
     cdc_rx_pending = 0;
+    cdc_stream_on = 1;
 }
 
 void usb_msc_init(void) {
@@ -2926,6 +3161,46 @@ void usb_msc_init(void) {
 
     REG32(NVIC_ISER0) = 1u << 20;
     usb_ready = 1;
+}
+
+void usb_msc_set_mode(uint8_t mode) {
+    if (!usb_ready && mode < USB_MODE_COUNT) {
+        usb_mode = mode;
+    }
+}
+
+uint8_t usb_msc_mode(void) {
+    return usb_mode;
+}
+
+// Re-enumerates with another interface set. Refused (0) while the drive is
+// busy, as for the bootloader export; the caller tries again later.
+uint8_t usb_msc_apply_mode(uint8_t mode) {
+    fw_update_status_t status;
+
+    if (mode >= USB_MODE_COUNT || mode == usb_mode) {
+        return 1;
+    }
+    if (!usb_ready) {
+        usb_mode = mode;
+        return 1;
+    }
+    uint32_t irq = cdc_pause_usb_irq();
+    fw_update_status(&status);
+    if (msc_state != MSC_IDLE || msc_out_pending || raw_flush_pending || raw_update_scan_pending ||
+        raw_update_streaming || msc_update_candidate ||
+        (status.state != FW_UPDATE_STATE_IDLE && status.state != FW_UPDATE_STATE_ERROR)) {
+        cdc_restore_usb_irq(irq);
+        return 0;
+    }
+    REG32(USB_BASE + 0x40u) |= 2u;
+    REG32(USB_BASE + 0x60u) |= 2u;
+    usb_msc_set_enabled(0);
+    (void)raw_write_flush();
+    delay_ms(300); // long enough for the host to see the device leave
+    usb_mode = mode;
+    usb_msc_set_enabled(1);
+    return 1;
 }
 
 void usb_msc_set_enabled(uint8_t enabled) {
@@ -3015,8 +3290,14 @@ void USB_LP_CAN1_RX0_IRQHandler(void) {
         return;
     }
     uint8_t budget = 8;
+    // ERR and PMAOVR are latched even though they do not raise the interrupt.
+    if (USB_ISTR & (USB_ISTR_ERR | USB_ISTR_PMAOVR)) {
+        USB_ISTR = (uint16_t)~(USB_ISTR_ERR | USB_ISTR_PMAOVR);
+        ++usb_diag[DIAG_USB_ERROR];
+    }
     while (budget-- && ((istr = USB_ISTR) & (USB_ISTR_CTR | USB_ISTR_RESET | USB_ISTR_SUSP | USB_ISTR_WKUP))) {
         if (istr & USB_ISTR_RESET) {
+            ++usb_diag[DIAG_RESET];
 #if SCOPE_RATE_PROBE
             ++diag_rst;
 #endif
@@ -3029,10 +3310,12 @@ void USB_LP_CAN1_RX0_IRQHandler(void) {
             ++diag_susp;
 #endif
             USB_ISTR = (uint16_t)~USB_ISTR_SUSP;
+            if (!usb_suspended) ++usb_diag[DIAG_SUSPEND];
             usb_suspended = 1;
         }
         if (istr & USB_ISTR_WKUP) {
             USB_ISTR = (uint16_t)~USB_ISTR_WKUP;
+            ++usb_diag[DIAG_WAKEUP];
             usb_suspended = 0;
             usb_last_frame = USB_FNR & 0x07FFu;
             usb_last_frame_ticks = board_wall_cycles();

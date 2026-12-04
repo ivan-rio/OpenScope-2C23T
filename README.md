@@ -108,6 +108,36 @@ After copying the file, select `ARBITRARY` as the generator waveform. The freque
 
 ## Build
 
+There are two firmware images, one per hardware variant (see [Hardware Versions](#hardware-versions)):
+
+| Image | Hardware | App start |
+| --- | --- | --- |
+| `F2C23T-v2026.12.4-HW4.0-08007000.bin` | HW4.0 | `0x08007000` |
+| `F2C23T-v2026.12.4-08008000.bin` | older than HW4.0 | `0x08008000` |
+
+Flash only the image that matches your hardware revision.
+
+### With zig (no clang or rust-lld needed)
+
+`tools/build_hw4.sh` builds either image with `zig cc`. It needs Python with the
+`ziglang` package and a bash shell (Git Bash on Windows):
+
+```sh
+pip install ziglang==0.13.0
+tools/build_hw4.sh                       # HW4.0
+HW_TARGET=lt-hw4 tools/build_hw4.sh      # older than HW4.0
+```
+
+Output files:
+
+- `build-zig-hw4/F2C23T-v2026.12.4-HW4.0-08007000.bin`
+- `build-zig-lt-hw4/F2C23T-v2026.12.4-08008000.bin`
+
+The script uses the same layout and defines as `make release-hw4` and
+`make release-lt-hw4`, and reads the source list from the Makefile.
+
+### With make, clang and rust-lld
+
 The default build targets devices older than HW4.0:
 
 ```sh
@@ -240,6 +270,37 @@ none, 1 too large, 2 bad vectors, 3 flash write failed, 4 transfer incomplete,
 This is the only way to confirm which firmware is running on a device whose
 keypad cannot be reached.
 
+## PC Client
+
+`pc-client/` is a desktop client for the device's USB serial port: oscilloscope
+with measurements and capture export, multimeter with a graph, generator
+control, screen mirror, remote keys and the event log. Its interface is in
+Ukrainian. It uses the line protocol described in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+Requirements: Python 3 with PyQt6 and pyserial.
+
+```sh
+cd pc-client
+pip install -r requirements.txt
+python openscope_gui.py
+```
+
+1. On the device, open **Settings → USB** and choose **DISK+COM** or **COM**.
+   In **DISK** mode there is no serial port.
+2. Connect the device with a USB data cable.
+3. In the client, pick the device's port in the list at the top (on Windows a
+   `COMn` port, often listed as "USB Serial Device"; on Linux `/dev/ttyACMn`)
+   and press **Підключитись** (Connect). Press the refresh button next to the
+   list if the device was plugged in after the client started.
+
+Only one program can hold the port at a time: close the client before using
+another tool on the same port.
+
+The other scripts in `pc-client/` (`autotest.py`, `probe_tests.py`,
+`calibrate_zero.py`, `scpi_demo.py`) come from the hw-v0.4 fork and have not
+been checked against this firmware. `python test_upstream_link.py` tests the
+client against a simulated port and needs no device.
+
 ## Hardware Versions
 
 There are at least two hardware variants:
@@ -247,11 +308,11 @@ There are at least two hardware variants:
 - `<HW4.0`: older hardware, app start at `0x08008000`, old FPGA transport.
 - `HW4.0`: newer hardware, app start at `0x08007000`, newer FPGA bitstream and GPIOC parallel FPGA transport.
 
-The older hardware build is the primary tested target at the moment. On HW4.0
-the in-app firmware update has now been verified on a real device, in both
-directions, including an update applied by a firmware that had itself been
-installed that way. Oscilloscope, signal generator, multimeter and storage
-behavior on HW4.0 still need confirmation on hardware.
+**Only the HW4.0 image from this repository has been tested on a real device.**
+The image for older hardware builds and passes the flash layout check, but it
+has not been run on hardware. That includes the PC client's line protocol, the
+USB mode setting and the other USB serial changes, which were only checked on
+HW4.0.
 
 ## Project Status
 

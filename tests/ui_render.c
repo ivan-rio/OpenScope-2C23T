@@ -27,6 +27,8 @@ uint8_t battery_percent(void) { return test_pct; }
 uint16_t battery_millivolts(void) { return test_mv; }
 uint8_t battery_is_charging(void) { return test_charging; }
 uint8_t usb_cdc_is_configured(void) { return test_usb; }
+uint8_t usb_cdc_stream_enabled(void) { return 1; }
+void dlog(uint8_t type, uint32_t data) { (void)type; (void)data; }
 uint8_t scope_hw_enabled(void) { return 1; }
 uint8_t scope_hw_ready(void) { return 1; }
 uint32_t load_counter_read(void) { return 0; }

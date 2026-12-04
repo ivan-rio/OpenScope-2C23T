@@ -1,4 +1,5 @@
 #include "board.h"
+#include "debuglog.h"
 #include "app_config.h"
 #include "dmm.h"
 #include "display.h"
@@ -182,6 +183,37 @@ static void service_dmm(uint32_t elapsed_ms) {
     }
 }
 
+// LOG?: USB link counters that changed since the last pass.
+static void log_usb_counters(void) {
+    static uint16_t seen[USB_DIAG_COUNT];
+    uint16_t now[USB_DIAG_COUNT];
+
+    usb_diag_counters(now);
+    for (uint8_t i = 0; i < USB_DIAG_COUNT; ++i) {
+        if (now[i] != seen[i]) {
+            seen[i] = now[i];
+            dlog(DLOG_USB, ((uint32_t)i << 16) | now[i]);
+        }
+    }
+}
+
+// LOG?: main loop passes over 150 ms, at most one entry a second.
+static void log_long_pass(uint32_t pass_ms) {
+    static uint32_t last_log;
+    static uint16_t skipped;
+
+    if (pass_ms <= 150u) {
+        return;
+    }
+    if ((uint32_t)(board_millis() - last_log) < 1000u) {
+        if (skipped < 0xFFFu) ++skipped;
+        return;
+    }
+    last_log = board_millis();
+    dlog(DLOG_LOOP_LONG, (pass_ms > 0xFFFu ? 0xFFFu : pass_ms) | ((uint32_t)skipped << 12));
+    skipped = 0;
+}
+
 int main(void) {
     board_init();
     siggen_shutdown();
@@ -191,8 +223,10 @@ int main(void) {
     board_buzzer_init();
 
     lcd_init();
+    usb_msc_set_mode(settings_usb_mode());
     usb_msc_init();
     ui_init();
+    dlog(DLOG_BOOT, 0);
     lcd_display_on();
     delay_ms(50);
     board_backlight_set(1);
@@ -201,10 +235,13 @@ int main(void) {
     uint32_t last_tick = board_millis(), last_beep = last_tick;
 
     while (1) {
+        usb_diag_loop_mark(); // DIAG? loop timing against USB SOF
         uint32_t active_start = load_counter_read();
         uint32_t now = board_millis();
         uint32_t elapsed_ms = now - last_tick;
         last_tick = now;
+        log_long_pass(elapsed_ms);
+        log_usb_counters();
         service_dmm(elapsed_ms);
         uint32_t events = input_take_event();
         if (events & KEY_POWER) shutdown_now(1);

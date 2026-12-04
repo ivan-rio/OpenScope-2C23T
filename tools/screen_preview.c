@@ -32,6 +32,10 @@ uint16_t battery_reference_millivolts(void) { return 3930; }
 static uint8_t charging;
 uint8_t battery_is_charging(void) { return charging; }
 uint8_t usb_cdc_is_configured(void) { return charging; }
+uint8_t usb_cdc_stream_enabled(void) { return 1; }
+void dlog(uint8_t type, uint32_t data) { (void)type; (void)data; }
+uint8_t usb_msc_mode(void) { return 0; }
+uint8_t usb_msc_apply_mode(uint8_t mode) { (void)mode; return 1; }
 
 uint8_t scope_hw_enabled(void) { return 1; }
 uint8_t scope_hw_ready(void) { return 1; }
@@ -355,7 +359,7 @@ int main(void) {
 
     ui.overlay = UI_OVERLAY_SETTINGS;
     ui.storage_known = 1; ui.storage_total_kb = 8192; ui.storage_free_kb = 7373;
-    for (uint8_t i = 0; i < 6u; ++i) {
+    for (uint8_t i = 0; i < SETTINGS_SELECTABLE_COUNT; ++i) {
         char name[32];
         ui.settings_row = i;
         draw_settings_menu();

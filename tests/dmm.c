@@ -27,6 +27,7 @@ static uint32_t usart_sts = 1u << 7, usart_dt;
 #undef volatile
 #undef __asm__
 #include "../src/ui.c"
+void dlog(uint8_t type, uint32_t data) { (void)type; (void)data; }
 #include "../src/font.c"
 
 static char last_usb_mode[16];

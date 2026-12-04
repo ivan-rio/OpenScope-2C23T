@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include "board.h"
+#include "debuglog.h"
 #include "dmm.h"
 #include "dmm_stats.h"
 #include "dmm_text.h"
@@ -341,6 +342,8 @@ static struct {
     uint16_t delay_ms, age_ms, result_ms;
     uint8_t range, done, arm, failed;
 } scope_cal;
+// What CAL:ZERO? reports about the last auto-zero, from the panel or the PC.
+static ui_remote_cal_status_t scope_cal_report;
 static uint8_t scope_auto_time_active;
 static uint8_t scope_auto_time_mask;
 static uint8_t scope_auto_time_steps_left;
@@ -441,6 +444,7 @@ static void ui_settings_copy(settings_state_t *dst, const settings_state_t *src)
     dst->startup_screen = src->startup_screen;
     dst->last_screen = src->last_screen;
     dst->sleep_enabled = src->sleep_enabled;
+    dst->usb_mode = src->usb_mode;
     dst->scope_timebase = src->scope_timebase;
     dst->scope_display = src->scope_display;
     dst->scope_cursor_mode = src->scope_cursor_mode;
@@ -528,10 +532,11 @@ enum {
     SETTINGS_ROW_DISPLAY = 1,
     SETTINGS_ROW_START = 2,
     SETTINGS_ROW_SLEEP = 3,
-    SETTINGS_ROW_BOOT_EXPORT = 4,
-    SETTINGS_ROW_RESET = 5,
-    SETTINGS_ROW_INFO = 6,
-    SETTINGS_ROW_COUNT = 7,
+    SETTINGS_ROW_USB = 4,
+    SETTINGS_ROW_BOOT_EXPORT = 5,
+    SETTINGS_ROW_RESET = 6,
+    SETTINGS_ROW_INFO = 7,
+    SETTINGS_ROW_COUNT = 8,
     SETTINGS_SELECTABLE_COUNT = SETTINGS_ROW_INFO,
     SETTINGS_BOOT_EXPORT_ROW = SETTINGS_ROW_BOOT_EXPORT,
     SETTINGS_GRID_COLUMNS = 3,
@@ -7293,6 +7298,10 @@ static const char *settings_value_text(uint8_t row, char out[12]) {
         uint8_t sleep = ui_settings.sleep_enabled < SETTINGS_SLEEP_COUNT ? ui_settings.sleep_enabled : 0u;
         return sleep_labels[sleep];
     }
+    if (row == SETTINGS_ROW_USB) {
+        static const char *const usb_labels[SETTINGS_USB_COUNT] = {"DISK+COM", "COM", "DISK"};
+        return usb_labels[ui_settings.usb_mode < SETTINGS_USB_COUNT ? ui_settings.usb_mode : 0u];
+    }
     if (row == SETTINGS_BOOT_EXPORT_ROW) {
         return "EXPORT";
     }
@@ -7573,10 +7582,11 @@ static void draw_settings_reset_overlay(void) {
 // ---------------------------------------------------------------------------
 
 static const char *const settings_tile_labels[] = {
-    "Beep", "Display", "Start", "Sleep", "Bootloader", "Reset",
+    "Beep", "Display", "Start", "Sleep", "USB", "Bootloader", "Reset",
 };
+// There is no medium USB glyph; the small one is centred in the icon box.
 static const char *const settings_tile_icons[] = {
-    ICON_BEEP_MD, ICON_DISPLAY_MD, ICON_START_MD, ICON_SLEEP_MD, ICON_EXPORT_MD, ICON_RESET_MD,
+    ICON_BEEP_MD, ICON_DISPLAY_MD, ICON_START_MD, ICON_SLEEP_MD, ICON_USB_SM, ICON_EXPORT_MD, ICON_RESET_MD,
 };
 
 // Sentence case for the upper-case setting values: "MEDIUM" -> "Medium".
@@ -7593,6 +7603,10 @@ static void settings_display_value(uint8_t row, char out[16]) {
                 return;
             }
         }
+    }
+    if (row == SETTINGS_ROW_USB) {
+        ui_text_copy(out, settings_value_text(row, scratch), 16);
+        return;
     }
     if (row == SETTINGS_BOOT_EXPORT_ROW) {
         ui_text_copy(out, "Export", 16);
@@ -7626,7 +7640,8 @@ static void draw_settings_tile(uint8_t row, uint16_t x, uint16_t y, uint16_t w, 
         gfx_round_rect(x, y, w, h, 12, bg, D_BG);
     }
     gfx_round_rect((uint16_t)(x + 9u), (uint16_t)(y + 9u), 24, 24, 7, selected ? accent : tint, bg);
-    gfx_text((int16_t)(x + 13u), (int16_t)(y + 13u), &font_icons, settings_tile_icons[row],
+    uint16_t icon_inset = row == SETTINGS_ROW_USB ? 15u : 13u;
+    gfx_text((int16_t)(x + icon_inset), (int16_t)(y + icon_inset), &font_icons, settings_tile_icons[row],
              selected ? D_BG : accent, selected ? accent : tint);
     gfx_text((int16_t)(x + 39u), (int16_t)(y + 14u), &font_small, settings_tile_labels[row], D_MUTED, bg);
 
@@ -7653,21 +7668,18 @@ static void draw_settings_tile(uint8_t row, uint16_t x, uint16_t y, uint16_t w, 
 static void draw_settings_info(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     char storage[20];
     char volts[12];
-    uint16_t tw;
-    int16_t right = (int16_t)(x + w - 12u);
+    int16_t right = (int16_t)(x + w - 10u);
     int16_t tx;
 
     gfx_round_rect(x, y, w, h, 12, D_CARD, D_BG);
-    gfx_round_rect((uint16_t)(x + 9u), (uint16_t)(y + (h - 24u) / 2u), 24, 24, 7, D_TRACK, D_CARD);
-    gfx_text((int16_t)(x + 13u), (int16_t)(y + (h - 24u) / 2u + 4u), &font_icons, ICON_INFO_MD, D_SUB, D_TRACK);
-    tx = gfx_text((int16_t)(x + 42u), (int16_t)(y + 8u), &font_small, "Firmware", D_MUTED, D_CARD);
+    tx = gfx_text((int16_t)(x + 10u), (int16_t)(y + 7u), &font_small, "Firmware", D_MUTED, D_CARD);
     {
         int16_t left;
         uint16_t pw = (uint16_t)(gfx_text_width(&font_small, hardware_revision_text()) + 12u);
-        dmm_draw_pill((int16_t)(tx + 6 + (int16_t)pw), (uint16_t)(y + 7u), hardware_revision_text(),
+        dmm_draw_pill((int16_t)(tx + 6 + (int16_t)pw), (uint16_t)(y + 6u), hardware_revision_text(),
                       D_SETTINGS_TINT, D_SETTINGS, D_CARD, &left);
     }
-    gfx_text((int16_t)(x + 42u), (int16_t)(y + 21u), &font_medium, FIRMWARE_VERSION_TEXT, D_TEXT, D_CARD);
+    gfx_text((int16_t)(x + 10u), (int16_t)(y + 20u), &font_medium, FIRMWARE_VERSION_TEXT, D_TEXT, D_CARD);
 
 #if BATTERY_REF_PROBE
     // Test build: the battery measured against VINTRV next to the ratiometric value.
@@ -7687,15 +7699,12 @@ static void draw_settings_info(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
         ui_text_append(storage, " MB free", sizeof(storage));
     }
 #endif
-    gfx_text_right(right, (int16_t)(y + 21u), &font_small, storage, D_SUB, D_CARD);
-    gfx_text_right(right, (int16_t)(y + 8u), &font_small, right_label, D_MUTED, D_CARD);
-
+    // Bottom line: battery on the left, the drive (or the reference) on the right.
+    (void)right_label;
     format_millivolts(battery_millivolts(), volts);
-    tw = gfx_text_width(&font_small, storage);
-    if (tw < gfx_text_width(&font_small, right_label)) tw = gfx_text_width(&font_small, right_label);
-    right = (int16_t)(right - (int16_t)tw - 12);
-    gfx_text_right(right, (int16_t)(y + 21u), &font_small, volts, D_SUB, D_CARD);
-    gfx_text_right(right, (int16_t)(y + 8u), &font_small, "Battery", D_MUTED, D_CARD);
+    tx = gfx_text((int16_t)(x + 10u), (int16_t)(y + h - 17u), &font_small, "Battery", D_MUTED, D_CARD);
+    gfx_text((int16_t)(tx + 5), (int16_t)(y + h - 17u), &font_small, volts, D_SUB, D_CARD);
+    gfx_text_right(right, (int16_t)(y + h - 17u), &font_small, storage, D_SUB, D_CARD);
 }
 
 static void draw_settings_menu(void) {
@@ -7706,7 +7715,8 @@ static void draw_settings_menu(void) {
         uint8_t line = (uint8_t)(row / SETTINGS_GRID_COLUMNS);
         draw_settings_tile(row, (uint16_t)(8u + col * 103u), (uint16_t)(28u + line * 60u), 98, 54);
     }
-    draw_settings_info(8, 148, 304, 50);
+    // The info card takes the cells after the last tile on the third line.
+    draw_settings_info((uint16_t)(8u + 103u), 148, 98 + 103, 54);
     ui_draw_key_hints(214, "move",
                       ui.settings_row >= SETTINGS_BOOT_EXPORT_ROW ? "open" : "change", "back");
 }
@@ -9309,8 +9319,21 @@ static void scope_auto_zero_begin(uint8_t mask) {
     scope_auto_zero_active = 1;
     for (unsigned ch = 0; ch < 2; ++ch)
         for (unsigned r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r)
+            scope_cal_report.before_x10[ch][r] = scope_cal_report.after_x10[ch][r] = 0;
+    scope_cal_report.state = UI_CAL_ZERO_RUNNING;
+    scope_cal_report.range = 0;
+    scope_cal_report.error_mask = 0;
+    dlog(DLOG_CAL, (1u << 16) | scope_auto_zero_mask);
+    for (unsigned ch = 0; ch < 2; ++ch)
+        for (unsigned r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r)
             scope_cal.bias[ch][r] = ui_settings.scope_bias[ch][r];
     scope_cal_start_range();
+}
+
+static void scope_cal_note_cancel(void) {
+    scope_cal_report.state = UI_CAL_ZERO_CANCELLED;
+    scope_cal_report.error_mask = 0;
+    dlog(DLOG_CAL, (0x14u << 16) | ((uint32_t)scope_cal_report.range << 8));
 }
 
 static void scope_cal_finish(uint8_t ok) {
@@ -9326,6 +9349,11 @@ static void scope_cal_finish(uint8_t ok) {
     }
     scope_cal.failed = !ok;
     scope_cal.result_ms = 1800;
+    scope_cal_report.state = ok ? UI_CAL_ZERO_DONE : UI_CAL_ZERO_FAILED;
+    scope_cal_report.range = scope_cal.range < SETTINGS_SCOPE_RANGE_COUNT ? scope_cal.range
+                                                                         : SETTINGS_SCOPE_RANGE_COUNT - 1u;
+    dlog(DLOG_CAL, ((ok ? 0x12u : 0x13u) << 16) | ((uint32_t)scope_cal_report.range << 8) |
+                       scope_cal_report.error_mask);
     scope_apply_settings_keep_frame(!ui.running && scope_frame_valid);
 }
 
@@ -9340,19 +9368,31 @@ static int scope_cal_measure(unsigned ch) {
         if (s < low) low = s;
         if (s > high) high = s;
     }
-    if (high - low > 24) return -1;
+    if (high - low > 24) {
+        scope_cal_report.error_mask |= (uint8_t)(1u << ch);
+        return -1;
+    }
     int32_t err = (int32_t)((sum * 256u + N/2) / N) - 128*256;
     uint16_t mag = (uint16_t)(err < 0 ? -err : err);
     uint16_t *bias = &scope_cal.bias[ch][scope_cal.range];
+    int16_t err_x10 = (int16_t)(err * 10 / 256);
+    if (scope_cal.search[ch].error == UINT16_MAX) {
+        scope_cal_report.before_x10[ch][scope_cal.range] = err_x10; // first look: the stored code
+    }
     if (mag < scope_cal.search[ch].error) {
         scope_cal.search[ch].error = mag;
         scope_cal.search[ch].best = *bias;
+        scope_cal_report.after_x10[ch][scope_cal.range] = err_x10;
     }
     if (err > 0) scope_cal.search[ch].hi = (int16_t)*bias - 1;
     else scope_cal.search[ch].lo = (int16_t)*bias + 1;
     if (mag <= 32u || scope_cal.search[ch].lo > scope_cal.search[ch].hi) {
         *bias = scope_cal.search[ch].best;
-        return scope_cal.search[ch].error <= 256u ? 1 : -1;
+        if (scope_cal.search[ch].error > 256u) {
+            scope_cal_report.error_mask |= (uint8_t)(1u << ch);
+            return -1;
+        }
+        return 1;
     }
     *bias = (uint16_t)((scope_cal.search[ch].lo + scope_cal.search[ch].hi) / 2);
     return 0;
@@ -9360,6 +9400,7 @@ static int scope_cal_measure(unsigned ch) {
 
 static uint8_t scope_auto_zero_tick(uint32_t elapsed_ms) {
     if (elapsed_ms >= (uint32_t)(4000 - scope_cal.age_ms)) {
+        scope_cal_report.error_mask |= (uint8_t)(3u & ~scope_cal.done); // never settled
         scope_cal_finish(0);
         return 1;
     }
@@ -9383,8 +9424,14 @@ static uint8_t scope_auto_zero_tick(uint32_t elapsed_ms) {
         if (result > 0) scope_cal.done |= (uint8_t)(1u << ch);
     }
     if (scope_cal.done == 3) {
-        if (++scope_cal.range == SETTINGS_SCOPE_RANGE_COUNT) scope_cal_finish(1);
-        else scope_cal_start_range();
+        dlog(DLOG_CAL, (2u << 16) | ((uint32_t)scope_cal.range << 8));
+        scope_cal_report.range = scope_cal.range;
+        if (++scope_cal.range == SETTINGS_SCOPE_RANGE_COUNT) {
+            scope_cal_finish(1);
+        } else {
+            scope_cal_report.range = scope_cal.range;
+            scope_cal_start_range();
+        }
         return 1;
     }
     uint16_t dac[2];
@@ -10022,6 +10069,8 @@ static void settings_adjust_current(int8_t dir) {
         cycle_u8(&ui_settings.sleep_enabled, SETTINGS_SLEEP_COUNT, dir);
         ui.sleep_ms = 0;
         ui.sleep_due = 0;
+    } else if (ui.settings_row == SETTINGS_ROW_USB) {
+        cycle_u8(&ui_settings.usb_mode, SETTINGS_USB_COUNT, dir); // applied by ui_usb_mode_tick()
     } else {
         (void)dir;
         changed = 0;
@@ -10149,7 +10198,7 @@ static void ui_direct_mode(uint8_t index) {
     ui_open_mode_menu_item(index);
 }
 
-static void ui_handle_menu_keys(uint32_t events) {
+static void ui_handle_menu_keys(uint32_t events, uint8_t from_panel) {
     if (ui.overlay == UI_OVERLAY_MODE_MENU) {
         if (events & KEY_MENU) {
             cycle_u8(&ui.menu_index, 4, 1);
@@ -10248,13 +10297,12 @@ static void ui_handle_menu_keys(uint32_t events) {
         ui_render();
         return;
     }
-    if (events & KEY_UP) {
-        settings_move_vertical(-1);
-        ui_render();
-        return;
-    }
-    if (events & KEY_DOWN) {
-        settings_move_vertical(1);
+    if (events & (KEY_UP | KEY_DOWN)) {
+        int8_t dir = (events & KEY_UP) ? -1 : 1;
+        // The panel reports its lower arrow as KEY_UP and its upper arrow as
+        // KEY_DOWN (see the scope handler). CDC directions are logical.
+        if (from_panel) dir = (int8_t)-dir;
+        settings_move_vertical(dir);
         ui_render();
         return;
     }
@@ -10662,6 +10710,7 @@ static uint8_t ui_handle_keys_math_menu(uint32_t events) {
 }
 
 static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
+    dlog(from_panel ? DLOG_KEY_EVENT : DLOG_KEY_REMOTE, events);
     ui.idle_ms = 0;
     ui.sleep_ms = 0;
     ui.sleep_due = 0;
@@ -10670,6 +10719,7 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
     if (scope_auto_zero_active && ui.mode == UI_MODE_SCOPE) {
         if (events & KEY_MENU) {
             scope_cal_finish(0);
+            scope_cal_note_cancel();
             scope_cal.result_ms = 0;
             ui_render();
         }
@@ -10677,7 +10727,7 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
     }
 
     if (ui.overlay == UI_OVERLAY_SETTINGS && ui.boot_export_state == BOOT_EXPORT_UI_CONFIRM) {
-        ui_handle_menu_keys(events);
+        ui_handle_menu_keys(events, from_panel);
         return;
     }
 
@@ -10764,7 +10814,7 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
     }
 
     if (ui.overlay != UI_OVERLAY_NONE) {
-        ui_handle_menu_keys(events);
+        ui_handle_menu_keys(events, from_panel);
         return;
     }
 
@@ -11232,7 +11282,7 @@ void ui_scope_bench_raw(uint8_t ch) {
 
 static void scope_stream_telemetry(uint32_t elapsed_ms) {
     static uint32_t scope_stream_acc_ms = 0;
-    if (!usb_cdc_is_configured() || ui.mode != UI_MODE_SCOPE) {
+    if (!usb_cdc_is_configured() || !usb_cdc_stream_enabled() || ui.mode != UI_MODE_SCOPE) {
         scope_stream_acc_ms = 0;
         return;
     }
@@ -11380,8 +11430,48 @@ static void ui_reset_hold_tick(uint32_t elapsed_ms) {
     }
 }
 
+// Settings -> USB takes effect once the value has rested a moment, so stepping
+// through the choices does not re-enumerate the device for each one. Also
+// follows a factory reset. A busy drive defers the switch.
+enum { USB_MODE_APPLY_DELAY_MS = 1200, USB_MODE_RETRY_MS = 500 };
+static uint16_t usb_mode_wait_ms;
+static uint8_t usb_mode_wanted = 0xFFu;
+
+static void ui_usb_mode_tick(uint32_t elapsed_ms) {
+    uint8_t want = ui_settings.usb_mode;
+
+    if (want >= SETTINGS_USB_COUNT || want == usb_msc_mode()) {
+        usb_mode_wanted = 0xFFu;
+        return;
+    }
+    if (want != usb_mode_wanted) {
+        usb_mode_wanted = want;
+        usb_mode_wait_ms = USB_MODE_APPLY_DELAY_MS;
+        return;
+    }
+    if (elapsed_ms < usb_mode_wait_ms) {
+        usb_mode_wait_ms = (uint16_t)(usb_mode_wait_ms - elapsed_ms);
+        return;
+    }
+    usb_mode_wait_ms = usb_msc_apply_mode(want) ? 0u : USB_MODE_RETRY_MS;
+}
+
+// LOG?: one entry per change of screen or overlay.
+static void ui_log_mode(void) {
+    static uint16_t logged = 0xFFFFu;
+    uint16_t now = (uint16_t)(((uint16_t)ui.overlay << 8) | ui.mode);
+
+    if (now != logged) {
+        logged = now;
+        dlog(DLOG_MODE, now);
+    }
+}
+
 void ui_tick(uint32_t elapsed_ms) {
     uint8_t rendered = 0;
+
+    ui_usb_mode_tick(elapsed_ms);
+    ui_log_mode();
 
 
     if (keys_injected) {
@@ -11625,6 +11715,7 @@ void ui_set_main_mode(uint8_t mode) {
     if (ui.mode != mode) {
         if (scope_auto_zero_active) {
             scope_cal_finish(0);
+            scope_cal_note_cancel();
             scope_cal.result_ms = 0;
         }
         ui_direct_mode(mode);
@@ -11702,6 +11793,7 @@ static void ui_gen_refresh(void) {
 }
 
 void ui_gen_set_output(uint8_t run) {
+    dlog(DLOG_GEN, ((uint32_t)(run ? 1u : 0u) << 16) | ui.gen_wave);
     gen_user_enabled = run ? 1u : 0u;
     gen_running = gen_user_enabled && ui.mode != UI_MODE_DMM;
     gen_apply();
@@ -11753,4 +11845,338 @@ uint8_t ui_gen_amplitude(void) {
 
 uint8_t ui_gen_duty(void) {
     return ui.gen_duty_percent;
+}
+
+// ---------------------------------------------------------------------------
+// Line protocol for pc-client (remote.c). Read-outs mirror the USB telemetry
+// above; changes go through the same steps as the keys and CDC setters.
+// ---------------------------------------------------------------------------
+
+_Static_assert(SCOPE_VISIBLE_SAMPLE_COUNT <= UI_REMOTE_SCOPE_POINTS,
+               "remote scope snapshot buffer too small");
+
+static uint8_t ui_remote_scope_frame_ok(void) {
+    return ui.mode == UI_MODE_SCOPE && scope_frame_valid &&
+           ui.scope_display == SCOPE_DISPLAY_YT && !scope_slow_roll_active();
+}
+
+void ui_remote_keepalive(void) {
+    ui.sleep_ms = 0;
+    ui.sleep_due = 0;
+}
+
+void ui_remote_get_state(ui_remote_state_t *out) {
+    out->mode = (uint8_t)ui.mode;
+    out->overlay = (uint8_t)ui.overlay;
+    out->dmm_mode = ui.dmm_mode;
+    out->scope_display = scope_safe_display();
+}
+
+uint8_t ui_remote_set_dmm_mode(uint8_t mode) {
+    if (mode >= DMM_MODE_COUNT || ui.mode != UI_MODE_DMM || ui.overlay != UI_OVERLAY_NONE) {
+        return 0;
+    }
+    ui_set_dmm_mode(mode);
+    return 1;
+}
+
+// The same 300 points the screen draws and $WAVE streams.
+void ui_remote_scope_snapshot(ui_remote_scope_t *out) {
+    const uint16_t count = SCOPE_VISIBLE_SAMPLE_COUNT;
+
+    out->display = scope_safe_display();
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        out->enabled[ch] = scope_ch_enabled[ch];
+        out->dc[ch] = scope_coupling_dc[ch];
+        out->vdiv_mv[ch] = scope_vdiv_mv_for_channel(ch);
+        out->min_raw[ch] = scope_filtered_min_raw(ch);
+        out->max_raw[ch] = scope_filtered_max_raw(ch);
+    }
+    // Time per point, so count * period equals the span the label shows.
+    // (float: a 64-bit divide would need a runtime helper that is not linked.)
+    out->sample_period_ns = (uint32_t)((float)scope_timebase_unit_ns_value() *
+                                       (float)(SCOPE_X_DIVS * 10u) / (float)count + 0.5f);
+    out->frame_id = scope_frame_id;
+    out->count = 0;
+    out->valid = ui_remote_scope_frame_ok();
+    if (!out->valid) {
+        return;
+    }
+    for (uint16_t i = 0; i < count; ++i) {
+        out->samples[0][i] = scope_display_sample_raw(i, 0, count - 1u);
+        out->samples[1][i] = scope_display_sample_raw(i, 1, count - 1u);
+    }
+    out->count = count;
+}
+
+const uint8_t *ui_remote_scope_raw(uint16_t *count, uint16_t *view_start, uint16_t *view_count,
+                                   uint16_t *trig_index, uint32_t *sample_period_ns) {
+    *count = 0;
+    *view_start = 0;
+    *view_count = 0;
+    *trig_index = 0;
+    *sample_period_ns = 0;
+    if (!ui_remote_scope_frame_ok()) {
+        return 0;
+    }
+    *count = SCOPE_SAMPLE_COUNT;
+    *view_start = scope_capture_window_start();
+    *view_count = scope_visible_sample_count();
+    *trig_index = (uint16_t)(*view_start + scope_trigger_screen_sample_pos());
+    if (*view_count) {
+        *sample_period_ns = (uint32_t)((float)scope_timebase_unit_ns_value() *
+                                       (float)(SCOPE_X_DIVS * 10u) / (float)*view_count + 0.5f);
+    }
+    return scope_samples; // [CH1 0][CH2 0][CH1 1]...
+}
+
+void ui_remote_scope_cfg_get(ui_remote_cfg_t *out) {
+    int16_t *v = out->v;
+
+    v[0] = scope_safe_timebase();
+    v[1] = ui.scope_trigger_mode;
+    v[2] = ui.scope_trigger_source;
+    v[3] = ui.scope_trigger_edge;
+    v[4] = ui.scope_trigger_level;
+    v[5] = scope_h_pos;
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        v[6 + ch * 5] = scope_ch_enabled[ch];
+        v[7 + ch * 5] = scope_probe_x10[ch];
+        v[8 + ch * 5] = scope_vdiv_ch[ch];
+        v[9 + ch * 5] = scope_coupling_dc[ch];
+        v[10 + ch * 5] = scope_ch_pos[ch];
+    }
+    out->running = ui.running ? 1u : 0u;
+    out->timebase_count = SCOPE_TIMEBASE_COUNT;
+    out->vdiv_count = SCOPE_VDIV_COUNT;
+}
+
+uint8_t ui_remote_scope_cfg_set(const int16_t v[UI_REMOTE_CFG_FIELDS]) {
+    if (ui.mode != UI_MODE_SCOPE || ui.overlay != UI_OVERLAY_NONE || scope_auto_zero_active) {
+        return UI_REMOTE_WRONG_MODE;
+    }
+    if (v[0] < 0 || v[0] >= SCOPE_TIMEBASE_COUNT || v[1] < 0 || v[1] >= SCOPE_TRIGGER_COUNT ||
+        v[2] < 1 || v[2] > 2 || v[3] < 0 || v[3] > 1 ||
+        v[4] < SCOPE_TRIGGER_RAW_MIN || v[4] > SCOPE_TRIGGER_RAW_MAX ||
+        v[5] < -SCOPE_H_POS_LIMIT || v[5] > SCOPE_H_POS_LIMIT) {
+        return UI_REMOTE_OUT_OF_RANGE;
+    }
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        const int16_t *c = &v[6 + ch * 5];
+
+        if (c[0] < 0 || c[0] > 1 || c[1] < 0 || c[1] > 1 || c[2] < 0 || c[2] >= SCOPE_VDIV_COUNT ||
+            c[3] < 0 || c[3] > 1) {
+            return UI_REMOTE_OUT_OF_RANGE;
+        }
+    }
+
+    scope_auto_cancel();
+    ui.scope_timebase = (uint8_t)v[0];
+    ui.scope_trigger_mode = (uint8_t)v[1];
+    ui.scope_trigger_source = (uint8_t)v[2];
+    ui.scope_trigger_edge = (uint8_t)v[3];
+    ui.scope_trigger_level = (uint8_t)v[4];
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        const int16_t *c = &v[6 + ch * 5];
+
+        scope_ch_enabled[ch] = (uint8_t)c[0];
+        scope_probe_x10[ch] = (uint8_t)c[1];
+        scope_vdiv_ch[ch] = (uint8_t)c[2];
+        scope_coupling_dc[ch] = (uint8_t)c[3];
+    }
+    scope_ch_enabled[scope_trigger_source_index()] = 1u; // the trigger source stays visible
+    ui.scope_vdiv = scope_safe_vdiv();
+    scope_h_pos = (int8_t)v[5];
+    scope_h_value_pos = scope_h_pos;
+    scope_h_value_timebase = scope_safe_timebase();
+    scope_cursor_time_sync_screen();
+    scope_cursor_level_sync_screen();
+    scope_trigger_reset();
+    scope_roll_trigger_reset();
+    scope_apply_settings();
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        scope_ch_pos[ch] = scope_clamp_channel_pos(ch, v[10 + ch * 5]);
+    }
+    scope_trace_invalidate();
+    if (ui.running && !scope_slow_roll_active()) {
+        scope_hw_arm();
+    }
+    ui_note_runtime_settings();
+    ui_render_mode_content();
+    return UI_REMOTE_OK;
+}
+
+int32_t ui_remote_measure(uint8_t ch, uint8_t what, uint8_t *ok) {
+    uint8_t min_raw;
+    uint8_t max_raw;
+
+    *ok = 0;
+    if (ch > 1u || !ui_remote_scope_frame_ok() || !scope_ch_enabled[ch]) {
+        return 0;
+    }
+    *ok = 1;
+    min_raw = scope_filtered_min_raw(ch);
+    max_raw = scope_filtered_max_raw(ch);
+    switch (what) {
+    case UI_REMOTE_MEAS_VPP:
+        return (int32_t)scope_raw_span_mv(ch, max_raw >= min_raw ? (uint8_t)(max_raw - min_raw) : 0u);
+    case UI_REMOTE_MEAS_VMAX:
+        return scope_raw_delta_mv(ch, max_raw);
+    case UI_REMOTE_MEAS_VMIN:
+        return scope_raw_delta_mv(ch, min_raw);
+    case UI_REMOTE_MEAS_VAVG:
+        return scope_filtered_mean_mv(ch);
+    case UI_REMOTE_MEAS_VRMS:
+        return (int32_t)scope_rms_raw_mv(ch, scope_filtered_rms_raw(ch));
+    case UI_REMOTE_MEAS_FREQ: {
+        float hz = scope_filtered_freq_hz(ch);
+        if (hz > 0.0f) {
+            return (int32_t)(hz + 0.5f);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    *ok = 0;
+    return 0;
+}
+
+uint32_t ui_remote_uv_per_count(uint8_t ch) {
+    int32_t mv = scope_counts_mv(ch > 1u ? 1u : ch, 1000, 1); // mV per 1000 counts = uV per count
+    return mv > 0 ? (uint32_t)mv : 0u;
+}
+
+uint8_t ui_remote_set_running(uint8_t run, uint8_t single) {
+    if (ui.mode != UI_MODE_SCOPE || ui.overlay != UI_OVERLAY_NONE || scope_auto_zero_active) {
+        return UI_REMOTE_WRONG_MODE;
+    }
+    if (single) {
+        ui.scope_trigger_mode = SCOPE_TRIGGER_SINGLE;
+        ui.running = 0; // re-arm even if it was running
+        run = 1;
+    }
+    ui_scope_set_running(run);
+    ui_note_runtime_settings();
+    return UI_REMOTE_OK;
+}
+
+uint32_t ui_remote_timebase_ns_per_div(void) {
+    return scope_timebase_unit_ns_value() * 10u;
+}
+
+void ui_remote_cal_get(uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT], uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT]) {
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        for (uint8_t r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r) {
+            bias[ch][r] = ui_settings.scope_bias[ch][r];
+            rate[ch][r] = ui_settings.scope_bias_rate[ch][r];
+        }
+    }
+}
+
+uint8_t ui_remote_cal_set(const uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT],
+                          const uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT]) {
+    if (scope_auto_zero_active) {
+        return UI_REMOTE_BUSY;
+    }
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        for (uint8_t r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r) {
+            if (bias[ch][r] > 4095u || !rate[ch][r] || rate[ch][r] > 4095u) {
+                return UI_REMOTE_OUT_OF_RANGE;
+            }
+        }
+    }
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        uint8_t bias_changed = 0, rate_changed = 0;
+        for (uint8_t r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r) {
+            bias_changed |= ui_settings.scope_bias[ch][r] != bias[ch][r];
+            rate_changed |= ui_settings.scope_bias_rate[ch][r] != rate[ch][r];
+            ui_settings.scope_bias[ch][r] = bias[ch][r];
+            ui_settings.scope_bias_rate[ch][r] = rate[ch][r];
+        }
+        // Written values count as a calibration; unchanged ones keep their origin.
+        if (bias_changed) ui_settings.scope_bias_source[ch] = SETTINGS_BIAS_CALIBRATED;
+#if HW_TARGET_HW40
+        if (rate_changed) ui_settings.scope_scale_source[ch] = SETTINGS_BIAS_CALIBRATED;
+#else
+        (void)rate_changed;
+#endif
+    }
+    settings_note(&ui_settings);
+    settings_flush();
+    if (ui.mode == UI_MODE_SCOPE) {
+        scope_apply_settings_keep_frame(!ui.running && scope_frame_valid);
+        ui_render_mode_content();
+    }
+    return UI_REMOTE_OK;
+}
+
+uint8_t ui_remote_cal_zero_start(void) {
+    if (scope_auto_zero_active) {
+        return UI_REMOTE_BUSY;
+    }
+    if (ui.mode != UI_MODE_SCOPE || ui.overlay != UI_OVERLAY_NONE || !scope_hw_enabled()) {
+        return UI_REMOTE_WRONG_MODE;
+    }
+    scope_auto_zero_begin(3u);
+    if (!scope_auto_zero_active) {
+        return UI_REMOTE_WRONG_MODE;
+    }
+    ui_render();
+    return UI_REMOTE_OK;
+}
+
+void ui_remote_cal_zero_status(ui_remote_cal_status_t *out) {
+    *out = scope_cal_report;
+    // Stopped some other way (manual zero shift, scope reset): not a result.
+    if (out->state == UI_CAL_ZERO_RUNNING && !scope_auto_zero_active) {
+        out->state = UI_CAL_ZERO_CANCELLED;
+    }
+}
+
+void ui_remote_settings(uint8_t out[UI_REMOTE_SETTINGS_FIELDS]) {
+    out[0] = ui_settings.beep_level;
+    out[1] = ui_settings.brightness_level;
+    out[2] = ui_settings.startup_screen;
+    out[3] = ui_settings.sleep_enabled;
+    out[4] = ui_settings.usb_mode;
+    out[5] = 0; // language: English only
+    out[6] = 0; // scope averaging: none
+}
+
+uint8_t ui_remote_gen_wave_valid(uint8_t wave) {
+    for (uint8_t i = 0; i < (uint8_t)sizeof(gen_wave_order); ++i) {
+        if (gen_wave_order[i] == wave) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void ui_remote_gen_get(ui_remote_gen_t *out) {
+    out->running = gen_running ? 1u : 0u;
+    out->wave = ui.gen_wave;
+    out->wave_count = SIGGEN_WAVE_COUNT;
+    out->freq_hz = ui.gen_freq_hz;
+    out->duty_percent = ui.gen_duty_percent;
+    out->amp_tenths_v = ui.gen_amp_tenths_v;
+}
+
+uint8_t ui_remote_gen_set(const ui_remote_gen_t *in) {
+    if (ui.mode == UI_MODE_DMM) {
+        return UI_REMOTE_WRONG_MODE; // the generator is off while the meter is on screen
+    }
+    if (in->running > 1u || !ui_remote_gen_wave_valid(in->wave) ||
+        in->freq_hz < GEN_MIN_FREQ_HZ || in->freq_hz > GEN_MAX_FREQ_HZ ||
+        in->duty_percent < 1u || in->duty_percent > 100u ||
+        in->amp_tenths_v < 1u || in->amp_tenths_v > 33u) {
+        return UI_REMOTE_OUT_OF_RANGE;
+    }
+    ui.gen_wave = in->wave;
+    ui.gen_freq_hz = in->freq_hz;
+    ui.gen_duty_percent = in->duty_percent;
+    ui.gen_amp_tenths_v = in->amp_tenths_v;
+    ui_gen_set_output(in->running); // gen_apply() and repaint, as GEN:RUN/STOP do
+    ui_note_runtime_settings();
+    return UI_REMOTE_OK;
 }
