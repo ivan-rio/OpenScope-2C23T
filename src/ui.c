@@ -11923,10 +11923,6 @@ uint8_t ui_remote_gen_wave_valid(uint8_t wave) {
     return 0;
 }
 
-const char *ui_remote_gen_wave_name(uint8_t wave) {
-    return wave < SIGGEN_WAVE_COUNT ? gen_wave_names[wave] : "";
-}
-
 void ui_remote_gen_get(ui_remote_gen_t *out) {
     out->running = gen_running ? 1u : 0u;
     out->wave = ui.gen_wave;

@@ -91,7 +91,6 @@ uint8_t ui_remote_gen_set(const ui_remote_gen_t *g) {
     return g->amp_tenths_v > 33u ? UI_REMOTE_OUT_OF_RANGE : UI_REMOTE_OK;
 }
 uint8_t ui_remote_gen_wave_valid(uint8_t wave) { return wave != 1u; }
-const char *ui_remote_gen_wave_name(uint8_t wave) { return wave ? "Square" : "Sine"; }
 
 // Runs a command; returns the reply text (binary bodies included).
 static const char *run(const char *cmd, uint8_t expect_handled) {
@@ -154,7 +153,7 @@ int main(void) {
     assert(!strcmp(run("SCOPECFG 4,0,1,0,128,0,1,0,3,1,0,1,1,5,0,0", 1), "ERR,NOT_IN_SCOPE\n"));
 
     assert(!strcmp(run("GEN?", 1), "GEN,1,0,1000,50,33,3\n"));
-    assert(!strcmp(run("GEN:WAVES?", 1), "WAVES,0=Sine,2=Square\n"));
+    assert(!strcmp(run("GEN:WAVES?", 1), "WAVES,0=SINE,2=SAW\n"));
     assert(!strcmp(run("GEN 1,2,5000,25,20", 1), "OK\n"));
     assert(gen_seen.running == 1 && gen_seen.wave == 2 && gen_seen.freq_hz == 5000 &&
            gen_seen.duty_percent == 25 && gen_seen.amp_tenths_v == 20);

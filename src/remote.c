@@ -4,6 +4,7 @@
 #include "board.h"
 #include "display.h"
 #include "dmm.h"
+#include "siggen.h"
 #include "ui.h"
 #include "usb_msc.h"
 
@@ -385,19 +386,27 @@ static void cmd_gen_get(void) {
     send_line(line, p);
 }
 
+// Protocol names, indexed by SIGGEN_WAVE_*; pc-client keys its previews on them.
+static const char *const wave_names[] = {
+    "SINE", "RECT", "SAW", "HALF", "FULL",
+    "P STEP", "R STEP", "EXP UP", "EXP DN", "DC",
+    "MULTI AUD", "SINK PLS", "LORENTZ", "TRIANGLE", "NOISE", "ARBITRARY",
+};
+_Static_assert(sizeof(wave_names) / sizeof(wave_names[0]) == SIGGEN_WAVE_COUNT, "wave names");
+
 static void cmd_gen_waves(void) {
     char line[320];
     char *p = put_str(line, "WAVES");
     ui_remote_gen_t g;
 
     ui_remote_gen_get(&g);
-    for (uint8_t w = 0; w < g.wave_count; ++w) {
+    for (uint8_t w = 0; w < g.wave_count && w < SIGGEN_WAVE_COUNT; ++w) {
         if (!ui_remote_gen_wave_valid(w)) {
             continue;
         }
         p = put_field(p, w);
         p = put_str(p, "=");
-        p = put_str(p, ui_remote_gen_wave_name(w));
+        p = put_str(p, wave_names[w]);
     }
     send_line(line, p);
 }

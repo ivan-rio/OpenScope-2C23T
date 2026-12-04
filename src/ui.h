@@ -102,4 +102,3 @@ const uint8_t *ui_remote_scope_raw(uint16_t *count, uint16_t *view_start, uint16
 void ui_remote_gen_get(ui_remote_gen_t *out);
 uint8_t ui_remote_gen_set(const ui_remote_gen_t *in);
 uint8_t ui_remote_gen_wave_valid(uint8_t wave);
-const char *ui_remote_gen_wave_name(uint8_t wave);
