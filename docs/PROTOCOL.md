@@ -1,7 +1,19 @@
 # USB COM protocol
 
-The firmware is always a composite device: a USB drive and a CDC virtual COM port (USB ID `2E3C:5720`).
-The port carries two protocols side by side:
+By default the firmware is a composite device: a USB drive and a CDC virtual COM port. Settings → USB
+picks what the host sees:
+
+| Setting | USB ID | Interfaces |
+|---|---|---|
+| DISK+COM (default) | `2E3C:5720` | drive + COM port (unchanged upstream device) |
+| COM | `2E3C:5722` | COM port only (as the fork's COM mode) |
+| DISK | `2E3C:5723` | drive only; no protocol |
+
+A change takes effect 1.2 s after the value stops changing: the device drops off the bus and comes back
+with the new interfaces. While the drive is busy (a transfer or a firmware update) the switch waits.
+The mode is saved with the other settings (record type `0xEB`; older builds ignore it).
+
+The COM port carries two protocols side by side:
 
 - **`$`-telemetry and commands** (upstream, used by FNIRSI 2C23T Studio): `$DMM`, `$MODE`, `$SCOPE`/`$WAVE`
   lines sent on their own, and commands such as `MODE:DCV`, `KEY:MENU`, `GEN:FREQ:1000`, `SCOPE:RUN`,
@@ -20,12 +32,18 @@ Differences from the fork's firmware (u17):
 
 | | |
 |---|---|
-| USB ID | `2E3C:5720` (fork: `5722`); no Settings → USB mode, always drive + COM port |
+| USB ID | `5720` for DISK+COM (fork: `5721`); COM `5722` and DISK `5723` as in the fork |
 | `*IDN?` | `F2C23T,OpenScope-USB-3,HW4.0` |
 | `VER?` | answered by the `$`-protocol: `$VER,<version>,<hardware>` |
 | `KEY UP` / `KEY DOWN` | logical directions (up on the screen), as `KEY:UP` / `KEY:DOWN` |
 | `SCOPE?` | the 300 points the screen draws (the same as `$WAVE`) |
-| Not yet ported | `SETTINGS?`, `DIAG?`, `LOG?`, `CAL?`, `CAL:SET`, `CAL:ZERO`, `CAL:ZERO?`, SCPI: reply `ERR,UNSUPPORTED` |
+| `SETTINGS?` | language and averaging always 0 (this firmware has neither setting) |
+| `LOG?` | only the event types listed below are recorded |
+| `CAL:ZERO` | runs the firmware's own auto-zero (the one on a long AUTO press); state 3 means it failed and nothing was saved |
+| SCPI | only with a leading `:` / `*`, or for roots the `$`-protocol does not use; `:WAV:PRE?` gives the calibrated volts per count |
+
+Builds from stage 1 of this port answer `ERR,UNSUPPORTED` to `SETTINGS?`, `DIAG?`, `LOG?`, the `CAL`
+commands and SCPI; `pc-client` treats that like the fork's `ERR,UNKNOWN_COMMAND`.
 
 ## Device and state
 
@@ -37,6 +55,28 @@ Differences from the fork's firmware (u17):
 | `STREAM?` | `STREAM,<0/1>` |
 | `KEY <NAME>` | `OK` or `ERR,UNKNOWN_KEY`. Names: `MOVE F2 F3 F4 AUTO MENU LEFT RIGHT UP DOWN OK CH1 CH2 SAVE`; `_LONG` suffix for `MOVE F2 F3 F4 AUTO SAVE CH1` |
 | `SCREEN?` | `BIN,SCREEN,153600,320,240,RGB565LE\n` + 153 600 bytes + `\n` |
+| `SETTINGS?` | `SETTINGS,<beep 0..4>,<display>,<start>,<sleep>,<usb 0 DISK+COM/1 COM/2 DISK>,<language 0>,<averaging 0>` |
+| `DIAG?` | `DIAG,` nine USB counters, then timing (below). Takes about 15 ms |
+| `LOG?` | `BIN,LOG,<bytes>,<entries>,<now ms>,<dropped>,<capacity 128>\n` + entries + `\n`. Entries read are removed |
+
+`DIAG?` counters (16-bit, wrapping): bus resets, DTR dropped, DTR raised, suspends, wakeups, write
+timeouts, lines dropped on a full transmit ring, command lines over 255 characters, USB error flags
+(ERR/PMAOVR). Timing, against the host's 1 ms SOF frames: core clock in kHz (0 without SOF), what
+`delay_ms(1)` really takes in µs, the average main loop pass in 0.1 ms, the longest pass in ms, and the
+number of passes; the loop figures restart with each `DIAG?`.
+
+`LOG?` entries are 8 bytes, little-endian: `ms` (u32, `board_millis()`), then `type << 24 | data`.
+
+| Type | Event | Data |
+|---|---|---|
+| 1 | firmware start | 0 |
+| 4 | panel keys handed to the UI | `KEY_*` bits |
+| 5 | keys from the PC (`KEY`, `KEY:`) | `KEY_*` bits |
+| 6 | main loop pass over 150 ms (at most one a second) | ms `\| skipped << 12` |
+| 7 | screen or overlay changed | `overlay << 8 \| mode` |
+| 9 | a `DIAG?` counter changed | `index << 16 \| value` |
+| 11 | generator output set | `running << 16 \| wave` |
+| 13 | auto-zero | `event << 16 \| range << 8 \| failed channels`; event 1 start, 2 range done, 0x12 saved, 0x13 failed, 0x14 cancelled |
 
 ## Multimeter
 
@@ -64,6 +104,45 @@ Differences from the fork's firmware (u17):
 | `GEN?` | `GEN,<output 0/1>,<wave>,<freq Hz>,<duty %>,<amplitude in 0.1 V>,<wave count>` |
 | `GEN a,b,c,d,e` | `OK`, `ERR,IN_DMM`, `ERR,OUT_OF_RANGE`, `ERR,BAD_ARG` (same order; 1..2 000 000 Hz, 1..100 %, 1..33) |
 | `GEN:WAVES?` | `WAVES,0=SINE,1=RECT,...` (only waves the generator accepts) |
+
+## Zero calibration
+
+| Command | Reply |
+|---|---|
+| `CAL?` | `CAL,<offset CH1 ×9>,<offset CH2 ×9>,<codes per division CH1 ×9>,<CH2 ×9>` (DAC codes, ranges 0..8) |
+| `CAL:SET <36 numbers>` | `OK`, `ERR,OUT_OF_RANGE` (offset > 4095, rate 0 or > 4095), `ERR,BUSY` or `ERR,BAD_ARG`. Saved at once; channels whose values changed count as calibrated |
+| `CAL:ZERO` | `OK`, `ERR,NOT_IN_SCOPE` (scope screen without menus only) or `ERR,BUSY`. Inputs must be grounded |
+| `CAL:ZERO?` | `CALZERO,<state>,<range>,<failed channels>,<before CH1 ×9>,<before CH2 ×9>,<after CH1 ×9>,<after CH2 ×9>` |
+
+`CAL:ZERO` runs the same auto-zero as a long AUTO press on the scope, for every range of both channels,
+and saves the result only if all ranges settle. States: 0 never run, 1 running, 2 saved, 3 failed
+(noisy or unreachable zero; nothing saved), 4 cancelled (MENU, a mode change or a manual zero shift).
+Before/after are the mean of a flat capture minus 128 in 0.1 ADC counts, at the stored code and at the
+code chosen.
+
+## SCPI
+
+A subset in the Rigol style, for pyvisa and similar tools. Commands without `?` reply nothing;
+`:SYST:ERR?` returns and clears the last error (`-113` undefined header, `-221` settings conflict,
+`-222` data out of range, `-224` illegal parameter value). Numbers come back as `<integer>E<exponent>`.
+
+| Command | Reply |
+|---|---|
+| `*OPC?`, `*CLS` | `1`; clears the error |
+| `:RUN`, `:STOP`, `:SING` | scope run, stop, one triggered capture (`-221` outside the scope screen) |
+| `:MEAS:VPP? / VMAX? / VMIN? / VAV? / VRMS? / FREQ? [CHAN1/CHAN2]` | volts or Hz as on screen; `9.9E37` when there is no value |
+| `:WAV:SOUR CHAN1/CHAN2`, `:WAV:SOUR?` | channel for `:WAV:DATA?` and `:WAV:PRE?` |
+| `:WAV:DATA?` | `#4NNNN` + all samples of the channel (8-bit, 128 = 0 V) + `\n`; `#40000` without a frame |
+| `:WAV:PRE?` | `0,0,<points>,1,<x increment s>,<x origin s>,0,<y increment V>,0,128` |
+| `:CHAN1:SCAL? / COUP? / DISP? / PROB?` | V/div, `DC`/`AC`, `1`/`0`, `10`/`1` |
+| `:TIM:SCAL?` | s/div |
+| `:SOUR:FUNC <name or number>`, `:SOUR:FREQ <Hz>`, `:SOUR:VOLT <V>`, `:SOUR:DCYC <%>` (and `?` forms) | generator; names as in `GEN:WAVES?` |
+| `:OUTP ON/OFF`, `:OUTP?` | generator output |
+| `:DMM:READ?`, `:DMM:UNIT?` | meter value and unit text |
+
+Long and short forms both work (`:MEASURE:FREQUENCY? CHANNEL1`). Without the leading colon a line is
+taken as SCPI only if it starts with `RUN`, `STOP`, `SING`, `WAV`, `MEAS`, `TIM`, `SOUR`, `OUTP`,
+`SYST`, `CHANn:` or `DMM:` — `MODE:`, `KEY:`, `GEN:` and `SCOPE:` stay with the `$`-protocol.
 
 ## Building
 

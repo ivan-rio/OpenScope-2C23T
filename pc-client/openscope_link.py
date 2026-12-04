@@ -448,7 +448,7 @@ def find_ports():
 
 
 OPENSCOPE_VID = 0x2E3C
-OPENSCOPE_PIDS = (0x5720, 0x5722)   # 5720: upstream (MSC+CDC), 5722: форк hw-v0.4 (режим COM)
+OPENSCOPE_PIDS = (0x5720, 0x5722)   # 5720: диск+COM, 5722: лише COM (Settings -> USB; так само у форку)
 
 
 def auto_port():
