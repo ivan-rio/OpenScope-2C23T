@@ -6,3 +6,4 @@ dist/
 *.map
 *.o
 build-zig-hw4/
+build-zig-lt-hw4/

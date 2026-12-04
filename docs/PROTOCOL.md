@@ -148,4 +148,6 @@ taken as SCPI only if it starts with `RUN`, `STOP`, `SING`, `WAV`, `MEAS`, `TIM`
 
 `tools/build_hw4.sh` builds the HW4.0 image (app at `0x08007000`) with zig
 (`pip install ziglang==0.13.0`); `make release-hw4` does the same with clang and rust-lld.
+`HW_TARGET=lt-hw4 tools/build_hw4.sh` builds the image for hardware older than HW4.0
+(app at `0x08008000`), like `make release-lt-hw4`.
 `tests/remote.c` covers the line protocol (`make test`), `pc-client/test_upstream_link.py` the client side.
