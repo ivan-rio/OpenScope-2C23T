@@ -11754,3 +11754,203 @@ uint8_t ui_gen_amplitude(void) {
 uint8_t ui_gen_duty(void) {
     return ui.gen_duty_percent;
 }
+
+// ---------------------------------------------------------------------------
+// Line protocol for pc-client (remote.c). Read-outs mirror the USB telemetry
+// above; changes go through the same steps as the keys and CDC setters.
+// ---------------------------------------------------------------------------
+
+_Static_assert(SCOPE_VISIBLE_SAMPLE_COUNT <= UI_REMOTE_SCOPE_POINTS,
+               "remote scope snapshot buffer too small");
+
+static uint8_t ui_remote_scope_frame_ok(void) {
+    return ui.mode == UI_MODE_SCOPE && scope_frame_valid &&
+           ui.scope_display == SCOPE_DISPLAY_YT && !scope_slow_roll_active();
+}
+
+void ui_remote_keepalive(void) {
+    ui.sleep_ms = 0;
+    ui.sleep_due = 0;
+}
+
+void ui_remote_get_state(ui_remote_state_t *out) {
+    out->mode = (uint8_t)ui.mode;
+    out->overlay = (uint8_t)ui.overlay;
+    out->dmm_mode = ui.dmm_mode;
+    out->scope_display = scope_safe_display();
+}
+
+uint8_t ui_remote_set_dmm_mode(uint8_t mode) {
+    if (mode >= DMM_MODE_COUNT || ui.mode != UI_MODE_DMM || ui.overlay != UI_OVERLAY_NONE) {
+        return 0;
+    }
+    ui_set_dmm_mode(mode);
+    return 1;
+}
+
+// The same 300 points the screen draws and $WAVE streams.
+void ui_remote_scope_snapshot(ui_remote_scope_t *out) {
+    const uint16_t count = SCOPE_VISIBLE_SAMPLE_COUNT;
+
+    out->display = scope_safe_display();
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        out->enabled[ch] = scope_ch_enabled[ch];
+        out->dc[ch] = scope_coupling_dc[ch];
+        out->vdiv_mv[ch] = scope_vdiv_mv_for_channel(ch);
+        out->min_raw[ch] = scope_filtered_min_raw(ch);
+        out->max_raw[ch] = scope_filtered_max_raw(ch);
+    }
+    // Time per point, so count * period equals the span the label shows.
+    // (float: a 64-bit divide would need a runtime helper that is not linked.)
+    out->sample_period_ns = (uint32_t)((float)scope_timebase_unit_ns_value() *
+                                       (float)(SCOPE_X_DIVS * 10u) / (float)count + 0.5f);
+    out->frame_id = scope_frame_id;
+    out->count = 0;
+    out->valid = ui_remote_scope_frame_ok();
+    if (!out->valid) {
+        return;
+    }
+    for (uint16_t i = 0; i < count; ++i) {
+        out->samples[0][i] = scope_display_sample_raw(i, 0, count - 1u);
+        out->samples[1][i] = scope_display_sample_raw(i, 1, count - 1u);
+    }
+    out->count = count;
+}
+
+const uint8_t *ui_remote_scope_raw(uint16_t *count, uint16_t *view_start, uint16_t *view_count,
+                                   uint16_t *trig_index, uint32_t *sample_period_ns) {
+    *count = 0;
+    *view_start = 0;
+    *view_count = 0;
+    *trig_index = 0;
+    *sample_period_ns = 0;
+    if (!ui_remote_scope_frame_ok()) {
+        return 0;
+    }
+    *count = SCOPE_SAMPLE_COUNT;
+    *view_start = scope_capture_window_start();
+    *view_count = scope_visible_sample_count();
+    *trig_index = (uint16_t)(*view_start + scope_trigger_screen_sample_pos());
+    if (*view_count) {
+        *sample_period_ns = (uint32_t)((float)scope_timebase_unit_ns_value() *
+                                       (float)(SCOPE_X_DIVS * 10u) / (float)*view_count + 0.5f);
+    }
+    return scope_samples; // [CH1 0][CH2 0][CH1 1]...
+}
+
+void ui_remote_scope_cfg_get(ui_remote_cfg_t *out) {
+    int16_t *v = out->v;
+
+    v[0] = scope_safe_timebase();
+    v[1] = ui.scope_trigger_mode;
+    v[2] = ui.scope_trigger_source;
+    v[3] = ui.scope_trigger_edge;
+    v[4] = ui.scope_trigger_level;
+    v[5] = scope_h_pos;
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        v[6 + ch * 5] = scope_ch_enabled[ch];
+        v[7 + ch * 5] = scope_probe_x10[ch];
+        v[8 + ch * 5] = scope_vdiv_ch[ch];
+        v[9 + ch * 5] = scope_coupling_dc[ch];
+        v[10 + ch * 5] = scope_ch_pos[ch];
+    }
+    out->running = ui.running ? 1u : 0u;
+    out->timebase_count = SCOPE_TIMEBASE_COUNT;
+    out->vdiv_count = SCOPE_VDIV_COUNT;
+}
+
+uint8_t ui_remote_scope_cfg_set(const int16_t v[UI_REMOTE_CFG_FIELDS]) {
+    if (ui.mode != UI_MODE_SCOPE || ui.overlay != UI_OVERLAY_NONE || scope_auto_zero_active) {
+        return UI_REMOTE_WRONG_MODE;
+    }
+    if (v[0] < 0 || v[0] >= SCOPE_TIMEBASE_COUNT || v[1] < 0 || v[1] >= SCOPE_TRIGGER_COUNT ||
+        v[2] < 1 || v[2] > 2 || v[3] < 0 || v[3] > 1 ||
+        v[4] < SCOPE_TRIGGER_RAW_MIN || v[4] > SCOPE_TRIGGER_RAW_MAX ||
+        v[5] < -SCOPE_H_POS_LIMIT || v[5] > SCOPE_H_POS_LIMIT) {
+        return UI_REMOTE_OUT_OF_RANGE;
+    }
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        const int16_t *c = &v[6 + ch * 5];
+
+        if (c[0] < 0 || c[0] > 1 || c[1] < 0 || c[1] > 1 || c[2] < 0 || c[2] >= SCOPE_VDIV_COUNT ||
+            c[3] < 0 || c[3] > 1) {
+            return UI_REMOTE_OUT_OF_RANGE;
+        }
+    }
+
+    scope_auto_cancel();
+    ui.scope_timebase = (uint8_t)v[0];
+    ui.scope_trigger_mode = (uint8_t)v[1];
+    ui.scope_trigger_source = (uint8_t)v[2];
+    ui.scope_trigger_edge = (uint8_t)v[3];
+    ui.scope_trigger_level = (uint8_t)v[4];
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        const int16_t *c = &v[6 + ch * 5];
+
+        scope_ch_enabled[ch] = (uint8_t)c[0];
+        scope_probe_x10[ch] = (uint8_t)c[1];
+        scope_vdiv_ch[ch] = (uint8_t)c[2];
+        scope_coupling_dc[ch] = (uint8_t)c[3];
+    }
+    scope_ch_enabled[scope_trigger_source_index()] = 1u; // the trigger source stays visible
+    ui.scope_vdiv = scope_safe_vdiv();
+    scope_h_pos = (int8_t)v[5];
+    scope_h_value_pos = scope_h_pos;
+    scope_h_value_timebase = scope_safe_timebase();
+    scope_cursor_time_sync_screen();
+    scope_cursor_level_sync_screen();
+    scope_trigger_reset();
+    scope_roll_trigger_reset();
+    scope_apply_settings();
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        scope_ch_pos[ch] = scope_clamp_channel_pos(ch, v[10 + ch * 5]);
+    }
+    scope_trace_invalidate();
+    if (ui.running && !scope_slow_roll_active()) {
+        scope_hw_arm();
+    }
+    ui_note_runtime_settings();
+    ui_render_mode_content();
+    return UI_REMOTE_OK;
+}
+
+uint8_t ui_remote_gen_wave_valid(uint8_t wave) {
+    for (uint8_t i = 0; i < (uint8_t)sizeof(gen_wave_order); ++i) {
+        if (gen_wave_order[i] == wave) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+const char *ui_remote_gen_wave_name(uint8_t wave) {
+    return wave < SIGGEN_WAVE_COUNT ? gen_wave_names[wave] : "";
+}
+
+void ui_remote_gen_get(ui_remote_gen_t *out) {
+    out->running = gen_running ? 1u : 0u;
+    out->wave = ui.gen_wave;
+    out->wave_count = SIGGEN_WAVE_COUNT;
+    out->freq_hz = ui.gen_freq_hz;
+    out->duty_percent = ui.gen_duty_percent;
+    out->amp_tenths_v = ui.gen_amp_tenths_v;
+}
+
+uint8_t ui_remote_gen_set(const ui_remote_gen_t *in) {
+    if (ui.mode == UI_MODE_DMM) {
+        return UI_REMOTE_WRONG_MODE; // the generator is off while the meter is on screen
+    }
+    if (in->running > 1u || !ui_remote_gen_wave_valid(in->wave) ||
+        in->freq_hz < GEN_MIN_FREQ_HZ || in->freq_hz > GEN_MAX_FREQ_HZ ||
+        in->duty_percent < 1u || in->duty_percent > 100u ||
+        in->amp_tenths_v < 1u || in->amp_tenths_v > 33u) {
+        return UI_REMOTE_OUT_OF_RANGE;
+    }
+    ui.gen_wave = in->wave;
+    ui.gen_freq_hz = in->freq_hz;
+    ui.gen_duty_percent = in->duty_percent;
+    ui.gen_amp_tenths_v = in->amp_tenths_v;
+    ui_gen_set_output(in->running); // gen_apply() and repaint, as GEN:RUN/STOP do
+    ui_note_runtime_settings();
+    return UI_REMOTE_OK;
+}

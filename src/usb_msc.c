@@ -5,6 +5,7 @@
 #include "bootloader.h"
 #include "fw_update.h"
 #include "hw.h"
+#include "remote.h"
 #include "screenshot.h"
 #include "stock_logo.h"
 #include "ui.h"
@@ -2625,13 +2626,20 @@ static void cdc_line_end(void) {
     if (!n && !overflow) {
         return;
     }
+    if (overflow) {
+        remote_line_too_long();
+        return;
+    }
     cdc_line[n] = 0;
     for (uint16_t i = 0; i < n; ++i) {
         if (cdc_line[i] >= 'a' && cdc_line[i] <= 'z') {
             cdc_line[i] = (char)(cdc_line[i] - 'a' + 'A');
         }
     }
-    handle_cdc_rx_command(cdc_line);
+    // The pc-client protocol first; what it does not know is a CDC command.
+    if (!remote_execute(cdc_line)) {
+        handle_cdc_rx_command(cdc_line);
+    }
 }
 
 // Keep OUT NAKed until the main loop can run the command outside the IRQ.

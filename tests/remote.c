@@ -1,0 +1,188 @@
+// Host test for the pc-client line protocol: reply formats, argument parsing
+// and which commands are left to the $-protocol CDC handler.
+#include "../src/remote.c"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static char out[200000];
+static size_t out_len;
+static uint8_t stream_on = 1;
+static uint32_t injected;
+static int16_t cfg_seen[UI_REMOTE_CFG_FIELDS];
+static ui_remote_gen_t gen_seen;
+static uint8_t dmm_mode_seen = 0xFF;
+static uint8_t mode_is_dmm = 1;
+static uint16_t framebuffer[LCD_WIDTH * LCD_HEIGHT];
+static uint8_t capture[2 * 2048];
+
+uint8_t usb_cdc_write(const uint8_t *data, uint32_t len, uint16_t timeout_ms) {
+    (void)timeout_ms;
+    assert(out_len + len <= sizeof(out));
+    memcpy(out + out_len, data, len);
+    out_len += len;
+    return 1;
+}
+void usb_cdc_set_stream(uint8_t on) { stream_on = on; }
+uint8_t usb_cdc_stream_enabled(void) { return stream_on; }
+const uint16_t *lcd_framebuffer(void) { return framebuffer; }
+const char *dmm_value_text(void) { return "1.234"; }
+const char *dmm_unit_text(void) { return "V"; }
+uint8_t dmm_reading_is_real(void) { return 1; }
+void ui_inject_keys(uint32_t events) { injected |= events; }
+void ui_remote_keepalive(void) {}
+void ui_remote_get_state(ui_remote_state_t *st) {
+    st->mode = mode_is_dmm ? 0 : 1;
+    st->overlay = 0;
+    st->dmm_mode = 1;
+    st->scope_display = 0;
+}
+uint8_t ui_remote_set_dmm_mode(uint8_t mode) {
+    dmm_mode_seen = mode;
+    return mode_is_dmm;
+}
+void ui_remote_scope_snapshot(ui_remote_scope_t *s) {
+    memset(s, 0, sizeof(*s));
+    s->valid = 1;
+    s->count = UI_REMOTE_SCOPE_POINTS;
+    s->enabled[0] = 1;
+    s->vdiv_mv[0] = 1000;
+    s->sample_period_ns = 400;
+    s->frame_id = 7;
+    for (unsigned i = 0; i < UI_REMOTE_SCOPE_POINTS; ++i) {
+        s->samples[0][i] = (uint8_t)i;
+        s->samples[1][i] = 128;
+    }
+}
+const uint8_t *ui_remote_scope_raw(uint16_t *count, uint16_t *view_start, uint16_t *view_count,
+                                   uint16_t *trig_index, uint32_t *period_ns) {
+    for (unsigned i = 0; i < 2048; ++i) {
+        capture[2 * i] = (uint8_t)i;
+        capture[2 * i + 1] = (uint8_t)(255 - (i & 0xFF));
+    }
+    *count = 2048;
+    *view_start = 100;
+    *view_count = 600;
+    *trig_index = 400;
+    *period_ns = 200;
+    return capture;
+}
+void ui_remote_scope_cfg_get(ui_remote_cfg_t *c) {
+    for (int i = 0; i < UI_REMOTE_CFG_FIELDS; ++i) c->v[i] = (int16_t)(i - 5);
+    c->running = 1;
+    c->timebase_count = 26;
+    c->vdiv_count = 9;
+}
+uint8_t ui_remote_scope_cfg_set(const int16_t v[UI_REMOTE_CFG_FIELDS]) {
+    memcpy(cfg_seen, v, sizeof(cfg_seen));
+    return mode_is_dmm ? UI_REMOTE_WRONG_MODE : UI_REMOTE_OK;
+}
+void ui_remote_gen_get(ui_remote_gen_t *g) {
+    g->running = 1;
+    g->wave = 0;
+    g->wave_count = 3;
+    g->freq_hz = 1000;
+    g->duty_percent = 50;
+    g->amp_tenths_v = 33;
+}
+uint8_t ui_remote_gen_set(const ui_remote_gen_t *g) {
+    gen_seen = *g;
+    return g->amp_tenths_v > 33u ? UI_REMOTE_OUT_OF_RANGE : UI_REMOTE_OK;
+}
+uint8_t ui_remote_gen_wave_valid(uint8_t wave) { return wave != 1u; }
+const char *ui_remote_gen_wave_name(uint8_t wave) { return wave ? "Square" : "Sine"; }
+
+// Runs a command; returns the reply text (binary bodies included).
+static const char *run(const char *cmd, uint8_t expect_handled) {
+    out_len = 0;
+    uint8_t handled = remote_execute(cmd);
+    if (handled != expect_handled) {
+        fprintf(stderr, "%s: handled=%u\n", cmd, handled);
+        assert(0);
+    }
+    out[out_len] = 0;
+    return out;
+}
+
+int main(void) {
+    assert(!strcmp(run("*IDN?", 1), "F2C23T,OpenScope-USB-3," HW_TARGET_NAME "\n"));
+    assert(!strcmp(run("STATE?", 1), "STATE,0,0,1,0\n"));
+    assert(!strcmp(run("DMM?", 1), "DMM,1,1.234,V,1\n"));
+    assert(!strcmp(run("DMM:MODE 3", 1), "OK\n") && dmm_mode_seen == 3);
+    assert(!strcmp(run("DMM:MODE 99", 1), "ERR,BAD_ARG\n"));
+    assert(!strcmp(run("DMM:MODE X", 1), "ERR,BAD_ARG\n"));
+
+    assert(!strcmp(run("KEY MENU", 1), "OK\n") && injected == KEY_MENU);
+    assert(!strcmp(run("KEY MOVE_LONG", 1), "OK\n") && (injected & KEY_MOVE_LONG));
+    assert(!strcmp(run("KEY POWER", 1), "ERR,UNKNOWN_KEY\n"));
+
+    assert(!strcmp(run("STREAM 0", 1), "OK\n") && !stream_on);
+    assert(!strcmp(run("STREAM?", 1), "STREAM,0\n"));
+    assert(!strcmp(run("STREAM 1", 1), "OK\n") && stream_on);
+    assert(!strcmp(run("STREAM 2", 1), "ERR,BAD_ARG\n"));
+
+    // SCREEN?: header, 153600 bytes, newline.
+    run("SCREEN?", 1);
+    const char *hdr = "BIN,SCREEN,153600,320,240,RGB565LE\n";
+    assert(!strncmp(out, hdr, strlen(hdr)));
+    assert(out_len == strlen(hdr) + 153600u + 1u && out[out_len - 1] == '\n');
+
+    // SCOPE?: 300 points per channel, CH1 then CH2.
+    run("SCOPE?", 1);
+    hdr = "BIN,SCOPE,600,1,0,300,400,7,1,1000,0,0,0,0,0,0,0,0\n";
+    assert(!strncmp(out, hdr, strlen(hdr)));
+    assert(out_len == strlen(hdr) + 600u + 1u);
+    assert((uint8_t)out[strlen(hdr) + 5] == 5 && (uint8_t)out[strlen(hdr) + 300] == 128);
+
+    // SCOPE:ALL?: de-interleaved channels and the window fields.
+    run("SCOPE:ALL?", 1);
+    hdr = "BIN,SCOPEALL,4096,1,0,2048,200,7,1,1000,0,0,0,0,0,0,0,0,100,600,400\n";
+    assert(!strncmp(out, hdr, strlen(hdr)));
+    assert(out_len == strlen(hdr) + 4096u + 1u);
+    assert((uint8_t)out[strlen(hdr) + 3] == 3 && (uint8_t)out[strlen(hdr) + 2048 + 3] == 252);
+
+    assert(!strcmp(run("SCOPECFG?", 1),
+                   "SCOPECFG,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7,8,9,10,1,26,9\n"));
+    mode_is_dmm = 0;
+    assert(!strcmp(run("SCOPECFG 4,0,1,0,128,-12,1,0,3,1,0,1,1,5,0,-7", 1), "OK\n"));
+    assert(cfg_seen[0] == 4 && cfg_seen[5] == -12 && cfg_seen[15] == -7);
+    assert(!strcmp(run("SCOPECFG 4,0,1", 1), "ERR,BAD_ARG\n"));
+    assert(!strcmp(run("SCOPECFG 4,0,1,0,128,0,1,0,3,1,0,1,1,5,0,0,9", 1), "ERR,BAD_ARG\n"));
+    assert(!strcmp(run("SCOPECFG 4,0,1,0,99999,0,1,0,3,1,0,1,1,5,0,0", 1), "ERR,OUT_OF_RANGE\n"));
+    mode_is_dmm = 1;
+    assert(!strcmp(run("SCOPECFG 4,0,1,0,128,0,1,0,3,1,0,1,1,5,0,0", 1), "ERR,NOT_IN_SCOPE\n"));
+
+    assert(!strcmp(run("GEN?", 1), "GEN,1,0,1000,50,33,3\n"));
+    assert(!strcmp(run("GEN:WAVES?", 1), "WAVES,0=Sine,2=Square\n"));
+    assert(!strcmp(run("GEN 1,2,5000,25,20", 1), "OK\n"));
+    assert(gen_seen.running == 1 && gen_seen.wave == 2 && gen_seen.freq_hz == 5000 &&
+           gen_seen.duty_percent == 25 && gen_seen.amp_tenths_v == 20);
+    assert(!strcmp(run("GEN 1,2,5000,25,40", 1), "ERR,OUT_OF_RANGE\n"));
+    assert(!strcmp(run("GEN 1,2,-5,25,20", 1), "ERR,BAD_ARG\n"));
+
+    // Fork commands not in this firmware fail fast.
+    assert(!strcmp(run("CAL?", 1), "ERR,UNSUPPORTED\n"));
+    assert(!strcmp(run("CAL:SET 1,2,3", 1), "ERR,UNSUPPORTED\n"));
+    assert(!strcmp(run(":MEAS:VPP? CHAN1", 1), "ERR,UNSUPPORTED\n"));
+    assert(!strcmp(run("LOG?", 1), "ERR,UNSUPPORTED\n"));
+
+    // Upstream $-protocol commands go to the CDC handler untouched.
+    static const char *const upstream[] = {
+        "MODE:DCV", "MODE:SCOPE", "KEY:MENU", "GEN:?", "GEN:RUN", "GEN:FREQ:1000",
+        "GEN:DUTY:?", "SCOPE:RUN", "SCOPE:TB:+", "SCOPE:FREQ?", "VER?", "UPD?", "SHOT",
+        "STREAMX", "", "UNKNOWN",
+    };
+    for (unsigned i = 0; i < sizeof(upstream) / sizeof(upstream[0]); ++i) {
+        run(upstream[i], 0);
+        assert(out_len == 0);
+    }
+
+    out_len = 0;
+    remote_line_too_long();
+    out[out_len] = 0;
+    assert(!strcmp(out, "ERR,LINE_TOO_LONG\n"));
+
+    puts("remote: ok");
+    return 0;
+}
