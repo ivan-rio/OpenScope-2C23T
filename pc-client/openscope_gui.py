@@ -134,7 +134,7 @@ class Worker(QThread):
                 self.full = True
                 return d
             except link.LinkError as e:
-                if "UNKNOWN_COMMAND" not in str(e):
+                if not link.is_unsupported(e):
                     raise
                 self.full = False                            # прошивка до u10: лише видимі 300 точок
         return dev.scope()
@@ -182,7 +182,7 @@ class Worker(QThread):
                             self.devlog.emit(dev.log())
                             self.has_log = True
                         except link.LinkError as e:
-                            if "UNKNOWN_COMMAND" not in str(e):
+                            if not link.is_unsupported(e):
                                 raise
                             self.has_log = False         # прошивка до u12
                     if self.want_screen and tick % 3 == 0:

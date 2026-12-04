@@ -24,6 +24,13 @@ class LinkError(Exception):
     pass
 
 
+def is_unsupported(err):
+    """True if the firmware does not have the command: fork builds answer UNKNOWN_COMMAND,
+    the upstream-based build answers UNSUPPORTED for fork commands it does not carry."""
+    text = str(err)
+    return "UNKNOWN_COMMAND" in text or "UNSUPPORTED" in text
+
+
 class Device:
     def __init__(self, port, timeout=2.0):
         self.ser = serial.Serial(port, 115200, timeout=timeout, write_timeout=timeout)
@@ -41,11 +48,16 @@ class Device:
         finally:
             self.ser.close()
 
-    def _line(self):
-        raw = self.ser.readline()
-        if not raw.endswith(b"\n"):
-            raise LinkError("timeout waiting for the device")
-        return raw[:-1].decode("ascii", "replace").rstrip("\r")
+    def _line(self, keep=()):
+        """Next reply line. Lines starting with '$' are the upstream firmware's telemetry
+        ($DMM, $SCOPE, $WAVE, $MODE, ...) and are skipped unless their prefix is in keep."""
+        while True:
+            raw = self.ser.readline()
+            if not raw.endswith(b"\n"):
+                raise LinkError("timeout waiting for the device")
+            line = raw[:-1].decode("ascii", "replace").rstrip("\r")
+            if not line.startswith("$") or line.startswith(tuple(keep)):
+                return line
 
     def _send(self, text):
         self.ser.write(text.encode("ascii") + b"\n")
@@ -119,8 +131,17 @@ class Device:
                 except LinkError:
                     break
                 if line.startswith("F2C23T,"):
+                    self._stream_off()
                     return line
         raise LinkError("device did not answer *IDN?")
+
+    def _stream_off(self):
+        """Upstream-based firmware streams telemetry on its own; this client polls, so mute
+        it (closing the port turns it back on). Fork firmware has no STREAM: ignore."""
+        try:
+            self.command("STREAM 0")
+        except LinkError:
+            pass
 
     DIAG_NAMES = ["скидань шини", "DTR опущено", "DTR піднято", "suspend", "wakeup",
                   "таймаутів запису", "відкинуто записів", "переповнень RX", "помилок USB",
@@ -134,7 +155,12 @@ class Device:
 
     def timing(self):
         """u10+: real main-loop timing measured against USB SOF frames, or None."""
-        p = self.command("DIAG?").split(",")
+        try:
+            p = self.command("DIAG?").split(",")
+        except LinkError as e:
+            if is_unsupported(e):
+                return None
+            raise
         if len(p) < 15:
             return None
         khz, d1, avg10, mx, loops = (int(x) for x in p[10:15])
@@ -234,9 +260,15 @@ class Device:
     AVG_VALUES = ["ВИМК", "4", "16", "64"]
 
     def version(self):
-        """u14+: firmware version text, e.g. v2026.10.1-u14."""
-        p = self.command("VER?").split(",", 1)
-        if p[0] != "VER":
+        """Firmware version text: fork builds answer VER,v2026.10.1-u14 (u14+),
+        upstream-based builds $VER,v2026.12.4,HW4.0."""
+        self.last_cmd = "VER?"
+        self._send("VER?")
+        line = self._line(keep=("$VER,",))
+        if line.startswith("ERR,"):
+            raise LinkError(line[4:])
+        p = line.split(",")
+        if p[0] not in ("VER", "$VER") or len(p) < 2:
             raise LinkError("unexpected VER reply")
         return p[1]
 
@@ -415,7 +447,8 @@ def find_ports():
     return [(p.device, p.description) for p in list_ports.comports()]
 
 
-OPENSCOPE_VID, OPENSCOPE_PID = 0x2E3C, 0x5722     # USB-ідентифікатор прошивки OpenScope (режим COM)
+OPENSCOPE_VID = 0x2E3C
+OPENSCOPE_PIDS = (0x5720, 0x5722)   # 5720: upstream (MSC+CDC), 5722: форк hw-v0.4 (режим COM)
 
 
 def auto_port():
@@ -423,11 +456,11 @@ def auto_port():
     from serial.tools import list_ports
     ports = list(list_ports.comports())
     for p in ports:
-        if p.vid == OPENSCOPE_VID and p.pid == OPENSCOPE_PID:
+        if p.vid == OPENSCOPE_VID and p.pid in OPENSCOPE_PIDS:
             return p.device
     for p in ports:
         if "OpenScope" in (p.description or "") or "OpenScope" in (p.product or ""):
             return p.device
     raise LinkError("прилад не знайдено серед портів: " +
                     (", ".join("%s (%s)" % (p.device, p.description) for p in ports) or "портів немає") +
-                    ". Перевірте кабель, режим USB COM або DISK+COM, і що програма на ПК закрита.")
+                    ". Перевірте кабель, режим USB (у прошивці форку - COM або DISK+COM) і що інша програма не тримає порт.")
