@@ -584,14 +584,468 @@ static void cmd_cal_zero_status(void) {
     send_line(line, p);
 }
 
-// --- dispatcher -------------------------------------------------------------
+// --- SCPI subset -------------------------------------------------------------
+// Lines that start with ':' or '*', or with a SCPI root below (MEAS, WAV, CHAN1,
+// SOUR, OUTP, ...). Commands without '?' send nothing back, as SCPI requires;
+// :SYST:ERR? reads the last error. Volts in V, frequency in Hz, time in s.
 
-// Fork commands that this firmware does not have (yet). They get an error
-// instead of silence so the client does not wait for a timeout.
-static uint8_t unsupported(const char *cmd) {
-    // SCPI (":MEAS:VPP?", "*OPC?", ...).
-    return cmd[0] == ':' || cmd[0] == '*';
+static int16_t scpi_error;       // 0 or the last SCPI error code
+static uint8_t scpi_wave_source; // 0 = CHAN1, 1 = CHAN2
+
+// One SCPI word: the short form is the capitals of the pattern, the long form all of it.
+static uint8_t scpi_word(const char **p, const char *pattern) {
+    const char *s = *p;
+    uint8_t len = 0;
+    uint8_t short_len = 0;
+    uint8_t long_len = 0;
+
+    while (s[len] && s[len] != ':' && s[len] != ' ' && s[len] != '?') {
+        ++len;
+    }
+    while (pattern[long_len]) {
+        if (pattern[long_len] >= 'A' && pattern[long_len] <= 'Z') {
+            short_len = (uint8_t)(long_len + 1u);
+        }
+        ++long_len;
+    }
+    if (len != short_len && len != long_len) {
+        return 0;
+    }
+    for (uint8_t i = 0; i < len; ++i) {
+        char c = pattern[i];
+        if (c >= 'a' && c <= 'z') {
+            c = (char)(c - 'a' + 'A');
+        }
+        if (s[i] != c) {
+            return 0;
+        }
+    }
+    *p = s + len;
+    return 1;
 }
+
+// As scpi_word, with a channel number 1 or 2 at the end (CHAN1, CHANNEL2).
+static uint8_t scpi_word_ch(const char **p, const char *pattern, uint8_t *ch) {
+    char word[16];
+    const char *s = *p;
+    const char *w = word;
+    uint8_t n = 0;
+
+    while (s[n] && s[n] != ':' && s[n] != ' ' && s[n] != '?' && n < sizeof(word) - 1u) {
+        word[n] = s[n];
+        ++n;
+    }
+    if (n < 2u || (word[n - 1u] != '1' && word[n - 1u] != '2')) {
+        return 0;
+    }
+    *ch = (uint8_t)(word[n - 1u] - '1');
+    word[n - 1u] = 0;
+    if (!scpi_word(&w, pattern) || *w) {
+        return 0;
+    }
+    *p = s + n;
+    return 1;
+}
+
+static uint8_t scpi_sep(const char **p) {
+    if (**p == ':') {
+        ++*p;
+        return 1;
+    }
+    return 0;
+}
+
+static void scpi_fail(int16_t code) {
+    scpi_error = code;
+}
+
+// A number with decimal point and exponent (1.5, 2E3, 0.25E-1) -> value x 10^scale, integer.
+static uint8_t scpi_number(const char *s, int8_t scale, int32_t *out) {
+    int32_t mant = 0;
+    int8_t exp10 = 0;
+    uint8_t neg = 0;
+    uint8_t digits = 0;
+    uint8_t frac = 0;
+
+    while (*s == ' ') {
+        ++s;
+    }
+    if (*s == '-' || *s == '+') {
+        neg = (uint8_t)(*s == '-');
+        ++s;
+    }
+    while ((*s >= '0' && *s <= '9') || (*s == '.' && !frac)) {
+        if (*s == '.') {
+            frac = 1;
+        } else if (mant < 100000000) {
+            mant = mant * 10 + (*s - '0');
+            exp10 = (int8_t)(exp10 - (frac ? 1 : 0));
+            digits = 1;
+        } else if (!frac) {
+            ++exp10; // integer digits past the precision
+        }
+        ++s;
+    }
+    if (!digits) {
+        return 0;
+    }
+    if (*s == 'E') {
+        int8_t e = 0;
+        uint8_t eneg = 0;
+
+        ++s;
+        if (*s == '-' || *s == '+') {
+            eneg = (uint8_t)(*s == '-');
+            ++s;
+        }
+        if (*s < '0' || *s > '9') {
+            return 0;
+        }
+        while (*s >= '0' && *s <= '9' && e < 30) {
+            e = (int8_t)(e * 10 + (*s++ - '0'));
+        }
+        exp10 = (int8_t)(exp10 + (eneg ? -e : e));
+    }
+    while (*s == ' ') {
+        ++s;
+    }
+    if (*s) {
+        return 0;
+    }
+    exp10 = (int8_t)(exp10 + scale);
+    while (exp10 > 0) {
+        if (mant > 214748364) {
+            return 0;
+        }
+        mant *= 10;
+        --exp10;
+    }
+    while (exp10 < 0) {
+        mant /= 10;
+        ++exp10;
+    }
+    *out = neg ? -mant : mant;
+    return 1;
+}
+
+// value x 10^exp written as "<integer>E<exponent>" (Python float() and pyvisa read it).
+static char *put_sci(char *p, int32_t value, int8_t exp) {
+    p = put_i32(p, value);
+    p = put_str(p, "E");
+    return put_i32(p, exp);
+}
+
+static void reply_sci(int32_t value, int8_t exp) {
+    char line[32];
+    char *p = put_sci(line, value, exp);
+
+    send_line(line, p);
+}
+
+static const char *scpi_arg(const char *p) {
+    while (*p == ' ') {
+        ++p;
+    }
+    return p;
+}
+
+static void scpi_waveform(const char *p) {
+    uint16_t count, view_start, view_count, trig;
+    uint32_t period_ns;
+    const uint8_t *raw;
+    uint8_t ch = 0;
+
+    if (scpi_word(&p, "SOURce")) {
+        if (*p == '?') {
+            reply_text(scpi_wave_source ? "CHAN2" : "CHAN1");
+        } else if (*p == ' ' && (p = scpi_arg(p), scpi_word_ch(&p, "CHANnel", &ch)) && !*p) {
+            scpi_wave_source = ch;
+        } else {
+            scpi_fail(-224);
+        }
+        return;
+    }
+    if (scpi_word(&p, "DATA") && *p == '?') {
+        char hdr[8];
+        char *h = hdr;
+
+        raw = ui_remote_scope_raw(&count, &view_start, &view_count, &trig, &period_ns);
+        if (!raw) {
+            count = 0;
+        }
+        // IEEE 488.2 definite length block: #4NNNN, the bytes, newline.
+        h = put_str(h, "#4");
+        *h++ = (char)('0' + count / 1000u % 10u);
+        *h++ = (char)('0' + count / 100u % 10u);
+        *h++ = (char)('0' + count / 10u % 10u);
+        *h++ = (char)('0' + count % 10u);
+        if (!send_bytes(hdr, (uint32_t)(h - hdr)) || (raw && !send_channel(raw, count, scpi_wave_source))) {
+            return;
+        }
+        (void)send_bytes("\n", 1);
+        return;
+    }
+    if (scpi_word(&p, "PREamble") && *p == '?') {
+        char line[160];
+        char *q;
+
+        raw = ui_remote_scope_raw(&count, &view_start, &view_count, &trig, &period_ns);
+        if (!raw) {
+            count = 0;
+        }
+        // Rigol order: format (0 = BYTE), type (0), points, 1, x increment, x origin, 0,
+        // y increment (V per count), y origin 0, y reference 128.
+        q = put_str(line, "0,0,");
+        q = put_u32(q, count);
+        q = put_str(q, ",1,");
+        q = put_sci(q, (int32_t)period_ns, -9);
+        q = put_str(q, ",");
+        q = put_sci(q, -(int32_t)((uint32_t)trig * period_ns), -9);
+        q = put_str(q, ",0,");
+        q = put_sci(q, (int32_t)ui_remote_uv_per_count(scpi_wave_source), -6);
+        q = put_str(q, ",0,128");
+        send_line(line, q);
+        return;
+    }
+    scpi_fail(-113);
+}
+
+static void scpi_measure(const char *p) {
+    static const char *const names[] = {"VPP", "VMAX", "VMIN", "VAVerage", "VRMS", "FREQuency"};
+    uint8_t what = 0xFFu;
+    uint8_t ch = 0;
+    uint8_t ok;
+    int32_t v;
+
+    for (uint8_t i = 0; i < 6u; ++i) {
+        if (scpi_word(&p, names[i])) {
+            what = i;
+            break;
+        }
+    }
+    if (what == 0xFFu && scpi_word(&p, "VAVG")) {
+        what = UI_REMOTE_MEAS_VAVG; // Rigol spelling
+    }
+    if (what == 0xFFu || *p != '?') {
+        scpi_fail(-113);
+        return;
+    }
+    ++p;
+    p = scpi_arg(p);
+    if (*p && (!scpi_word_ch(&p, "CHANnel", &ch) || *p)) {
+        scpi_fail(-224);
+        return;
+    }
+    v = ui_remote_measure(ch, what, &ok);
+    if (!ok) {
+        reply_text("9.9E37"); // SCPI "no value"
+    } else if (what == UI_REMOTE_MEAS_FREQ) {
+        reply_sci(v, 0);
+    } else {
+        reply_sci(v, -3);
+    }
+}
+
+static void scpi_channel(uint8_t ch, const char *p) {
+    ui_remote_cfg_t cfg;
+    const int16_t *c;
+
+    ui_remote_scope_cfg_get(&cfg);
+    c = &cfg.v[6 + ch * 5]; // enabled, x10 probe, V/div index, DC, position
+    if (scpi_word(&p, "SCALe") && *p == '?') {
+        ui_remote_scope_snapshot(&scope_snapshot);
+        reply_sci((int32_t)scope_snapshot.vdiv_mv[ch], -3);
+    } else if (scpi_word(&p, "COUPling") && *p == '?') {
+        reply_text(c[3] ? "DC" : "AC");
+    } else if (scpi_word(&p, "DISPlay") && *p == '?') {
+        reply_text(c[0] ? "1" : "0");
+    } else if (scpi_word(&p, "PROBe") && *p == '?') {
+        reply_text(c[1] ? "10" : "1");
+    } else {
+        scpi_fail(-113);
+    }
+}
+
+static void scpi_gen_apply(const ui_remote_gen_t *g) {
+    uint8_t r = ui_remote_gen_set(g);
+
+    if (r != UI_REMOTE_OK) {
+        scpi_fail(r == UI_REMOTE_WRONG_MODE ? -221 : -222); // settings conflict / out of range
+    }
+}
+
+static void scpi_source(const char *p) {
+    ui_remote_gen_t g;
+    int32_t v;
+
+    ui_remote_gen_get(&g);
+    if (scpi_word(&p, "FUNCtion")) {
+        uint8_t r = 0xFFu;
+
+        if (*p == '?') {
+            reply_text(g.wave < SIGGEN_WAVE_COUNT ? wave_names[g.wave] : "");
+            return;
+        }
+        p = scpi_arg(p);
+        for (uint8_t w = 0; w < SIGGEN_WAVE_COUNT; ++w) {
+            if (equals(p, wave_names[w]) && ui_remote_gen_wave_valid(w)) {
+                r = w;
+            }
+        }
+        if (r == 0xFFu && scpi_number(p, 0, &v) && v >= 0 && v < SIGGEN_WAVE_COUNT) {
+            r = (uint8_t)v;
+        }
+        if (r == 0xFFu) {
+            scpi_fail(-224);
+            return;
+        }
+        g.wave = r;
+    } else if (scpi_word(&p, "FREQuency")) {
+        if (*p == '?') {
+            reply_sci((int32_t)g.freq_hz, 0);
+            return;
+        }
+        if (!scpi_number(p, 0, &v) || v < 0) {
+            scpi_fail(-224);
+            return;
+        }
+        g.freq_hz = (uint32_t)v;
+    } else if (scpi_word(&p, "VOLTage")) {
+        if (*p == '?') {
+            reply_sci(g.amp_tenths_v, -1);
+            return;
+        }
+        if (!scpi_number(p, 1, &v) || v < 0 || v > 255) {
+            scpi_fail(-224);
+            return;
+        }
+        g.amp_tenths_v = (uint8_t)v;
+    } else if (scpi_word(&p, "DCYCle")) {
+        if (*p == '?') {
+            reply_sci(g.duty_percent, 0);
+            return;
+        }
+        if (!scpi_number(p, 0, &v) || v < 0 || v > 255) {
+            scpi_fail(-224);
+            return;
+        }
+        g.duty_percent = (uint8_t)v;
+    } else {
+        scpi_fail(-113);
+        return;
+    }
+    scpi_gen_apply(&g);
+}
+
+static void scpi_output(const char *p) {
+    ui_remote_gen_t g;
+
+    ui_remote_gen_get(&g);
+    if (*p == '?') {
+        reply_text(g.running ? "1" : "0");
+        return;
+    }
+    p = scpi_arg(p);
+    if (equals(p, "ON") || equals(p, "1")) {
+        g.running = 1;
+    } else if (equals(p, "OFF") || equals(p, "0")) {
+        g.running = 0;
+    } else {
+        scpi_fail(-224);
+        return;
+    }
+    scpi_gen_apply(&g);
+}
+
+static void scpi_run(uint8_t run, uint8_t single) {
+    if (ui_remote_set_running(run, single) != UI_REMOTE_OK) {
+        scpi_fail(-221);
+    }
+}
+
+static void scpi_execute(const char *p) {
+    uint8_t ch;
+
+    scpi_sep(&p);
+    if (equals(p, "*OPC?")) {
+        reply_text("1");
+    } else if (equals(p, "*CLS")) {
+        scpi_error = 0;
+    } else if (scpi_word(&p, "RUN") && !*p) {
+        scpi_run(1, 0);
+    } else if (scpi_word(&p, "STOP") && !*p) {
+        scpi_run(0, 0);
+    } else if (scpi_word(&p, "SINGle") && !*p) {
+        scpi_run(1, 1);
+    } else if (scpi_word(&p, "WAVeform") && scpi_sep(&p)) {
+        scpi_waveform(p);
+    } else if (scpi_word(&p, "MEASure") && scpi_sep(&p)) {
+        scpi_measure(p);
+    } else if (scpi_word_ch(&p, "CHANnel", &ch) && scpi_sep(&p)) {
+        scpi_channel(ch, p);
+    } else if (scpi_word(&p, "TIMebase") && scpi_sep(&p) && scpi_word(&p, "SCALe") && *p == '?') {
+        reply_sci((int32_t)ui_remote_timebase_ns_per_div(), -9);
+    } else if (scpi_word(&p, "SOURce") && scpi_sep(&p)) {
+        scpi_source(p);
+    } else if (scpi_word(&p, "OUTPut")) {
+        scpi_output(p);
+    } else if (scpi_word(&p, "DMM") && scpi_sep(&p)) {
+        if (scpi_word(&p, "READ") && *p == '?') {
+            reply_text(dmm_value_text());
+        } else if (scpi_word(&p, "UNIT") && *p == '?') {
+            reply_text(dmm_unit_text());
+        } else {
+            scpi_fail(-113);
+        }
+    } else if (scpi_word(&p, "SYSTem") && scpi_sep(&p) && scpi_word(&p, "ERRor") && *p == '?') {
+        static const struct {
+            int16_t code;
+            const char *text;
+        } texts[] = {
+            {0, "0,\"No error\""},
+            {-113, "-113,\"Undefined header\""},
+            {-221, "-221,\"Settings conflict\""},
+            {-222, "-222,\"Data out of range\""},
+            {-224, "-224,\"Illegal parameter value\""},
+        };
+        const char *text = texts[0].text;
+
+        for (uint8_t i = 0; i < sizeof(texts) / sizeof(texts[0]); ++i) {
+            if (texts[i].code == scpi_error) {
+                text = texts[i].text;
+            }
+        }
+        reply_text(text);
+        scpi_error = 0;
+    } else {
+        scpi_fail(-113);
+    }
+}
+
+// SCPI without the leading colon is taken only for roots the $-protocol does not
+// use (its MODE:, KEY:, GEN:, SCOPE: stay with the CDC handler).
+static uint8_t scpi_line(const char *cmd) {
+    static const char *const roots[] = {
+        "RUN", "STOP", "SINGle", "WAVeform", "MEASure", "TIMebase", "SOURce", "OUTPut", "SYSTem", "DMM",
+    };
+    const char *p;
+    uint8_t ch;
+
+    if (cmd[0] == ':' || cmd[0] == '*') {
+        return 1;
+    }
+    for (uint8_t i = 0; i < sizeof(roots) / sizeof(roots[0]); ++i) {
+        p = cmd;
+        if (scpi_word(&p, roots[i]) && (*p == ':' || *p == '?' || *p == ' ' || !*p)) {
+            // DMM only with a SCPI word after it (DMM? and DMM:MODE are ours).
+            return i + 1u < sizeof(roots) / sizeof(roots[0]) || *p == ':';
+        }
+    }
+    p = cmd;
+    return scpi_word_ch(&p, "CHANnel", &ch) && *p == ':';
+}
+
+// --- dispatcher -------------------------------------------------------------
 
 uint8_t remote_execute(const char *cmd) {
     const char *arg;
@@ -638,8 +1092,8 @@ uint8_t remote_execute(const char *cmd) {
         cmd_gen_waves();
     } else if ((arg = after(cmd, "GEN ")) != 0) {
         cmd_gen_set(arg);
-    } else if (unsupported(cmd)) {
-        reply_err("UNSUPPORTED");
+    } else if (scpi_line(cmd)) {
+        scpi_execute(cmd); // ":MEAS:VPP? CHAN1", "MEAS:VPP?", "*OPC?"
     } else {
         return 0;
     }

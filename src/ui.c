@@ -12007,6 +12007,65 @@ uint8_t ui_remote_scope_cfg_set(const int16_t v[UI_REMOTE_CFG_FIELDS]) {
     return UI_REMOTE_OK;
 }
 
+int32_t ui_remote_measure(uint8_t ch, uint8_t what, uint8_t *ok) {
+    uint8_t min_raw;
+    uint8_t max_raw;
+
+    *ok = 0;
+    if (ch > 1u || !ui_remote_scope_frame_ok() || !scope_ch_enabled[ch]) {
+        return 0;
+    }
+    *ok = 1;
+    min_raw = scope_filtered_min_raw(ch);
+    max_raw = scope_filtered_max_raw(ch);
+    switch (what) {
+    case UI_REMOTE_MEAS_VPP:
+        return (int32_t)scope_raw_span_mv(ch, max_raw >= min_raw ? (uint8_t)(max_raw - min_raw) : 0u);
+    case UI_REMOTE_MEAS_VMAX:
+        return scope_raw_delta_mv(ch, max_raw);
+    case UI_REMOTE_MEAS_VMIN:
+        return scope_raw_delta_mv(ch, min_raw);
+    case UI_REMOTE_MEAS_VAVG:
+        return scope_filtered_mean_mv(ch);
+    case UI_REMOTE_MEAS_VRMS:
+        return (int32_t)scope_rms_raw_mv(ch, scope_filtered_rms_raw(ch));
+    case UI_REMOTE_MEAS_FREQ: {
+        float hz = scope_filtered_freq_hz(ch);
+        if (hz > 0.0f) {
+            return (int32_t)(hz + 0.5f);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    *ok = 0;
+    return 0;
+}
+
+uint32_t ui_remote_uv_per_count(uint8_t ch) {
+    int32_t mv = scope_counts_mv(ch > 1u ? 1u : ch, 1000, 1); // mV per 1000 counts = uV per count
+    return mv > 0 ? (uint32_t)mv : 0u;
+}
+
+uint8_t ui_remote_set_running(uint8_t run, uint8_t single) {
+    if (ui.mode != UI_MODE_SCOPE || ui.overlay != UI_OVERLAY_NONE || scope_auto_zero_active) {
+        return UI_REMOTE_WRONG_MODE;
+    }
+    if (single) {
+        ui.scope_trigger_mode = SCOPE_TRIGGER_SINGLE;
+        ui.running = 0; // re-arm even if it was running
+        run = 1;
+    }
+    ui_scope_set_running(run);
+    ui_note_runtime_settings();
+    return UI_REMOTE_OK;
+}
+
+uint32_t ui_remote_timebase_ns_per_div(void) {
+    return scope_timebase_unit_ns_value() * 10u;
+}
+
 void ui_remote_cal_get(uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT], uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT]) {
     for (uint8_t ch = 0; ch < 2u; ++ch) {
         for (uint8_t r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r) {

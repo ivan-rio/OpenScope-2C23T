@@ -105,6 +105,18 @@ uint8_t ui_remote_gen_set(const ui_remote_gen_t *g) {
     return g->amp_tenths_v > 33u ? UI_REMOTE_OUT_OF_RANGE : UI_REMOTE_OK;
 }
 uint8_t ui_remote_gen_wave_valid(uint8_t wave) { return wave != 1u; }
+static uint8_t run_seen = 0xFF, single_seen = 0xFF;
+int32_t ui_remote_measure(uint8_t ch, uint8_t what, uint8_t *ok) {
+    *ok = ch == 0;
+    return what == UI_REMOTE_MEAS_FREQ ? 1000 : (what == UI_REMOTE_MEAS_VMIN ? -250 : 3300);
+}
+uint32_t ui_remote_uv_per_count(uint8_t ch) { return ch ? 0 : 37736; }
+uint8_t ui_remote_set_running(uint8_t run, uint8_t single) {
+    run_seen = run;
+    single_seen = single;
+    return mode_is_dmm ? UI_REMOTE_WRONG_MODE : UI_REMOTE_OK;
+}
+uint32_t ui_remote_timebase_ns_per_div(void) { return 50000; }
 static uint16_t cal_bias[2][SETTINGS_SCOPE_RANGE_COUNT];
 static uint16_t cal_rate[2][SETTINGS_SCOPE_RANGE_COUNT];
 static uint8_t cal_busy;
@@ -267,13 +279,51 @@ int main(void) {
         assert(commas == 39);
         mode_is_dmm = 1;
     }
-    assert(!strcmp(run(":MEAS:VPP? CHAN1", 1), "ERR,UNSUPPORTED\n"));
+    // SCPI subset.
+    assert(!strcmp(run(":MEAS:VPP? CHAN1", 1), "3300E-3\n"));
+    assert(!strcmp(run("MEAS:VMIN?", 1), "-250E-3\n"));
+    assert(!strcmp(run(":MEASURE:FREQUENCY? CHANNEL1", 1), "1000E0\n"));
+    assert(!strcmp(run(":MEAS:VAVG? CHAN2", 1), "9.9E37\n"));
+    assert(!strcmp(run("*OPC?", 1), "1\n"));
+    assert(!strcmp(run(":TIM:SCAL?", 1), "50000E-9\n"));
+    assert(!strcmp(run(":CHAN1:SCAL?", 1), "1000E-3\n"));
+    assert(!strcmp(run("CHAN2:COUP?", 1), "DC\n")); // cfg v[14] = 9
+    assert(!strcmp(run(":WAV:SOUR?", 1), "CHAN1\n"));
+    assert(!strcmp(run(":WAV:PRE?", 1), "0,0,2048,1,200E-9,-80000E-9,0,37736E-6,0,128\n"));
+    run(":WAV:DATA?", 1);
+    assert(out_len == 6u + 2048u + 1u && !strncmp(out, "#42048", 6) && (uint8_t)out[6 + 5] == 5u);
+    assert(!strcmp(run(":WAV:SOUR CHAN2", 1), ""));
+    run(":WAV:DATA?", 1);
+    assert((uint8_t)out[6] == 255u);
+    run(":WAV:SOUR CHAN1", 1);
+    mode_is_dmm = 0;
+    assert(!strcmp(run(":SING", 1), "") && run_seen == 1 && single_seen == 1);
+    assert(!strcmp(run("STOP", 1), "") && run_seen == 0 && single_seen == 0);
+    assert(!strcmp(run(":SOUR:FREQ 2.5E3", 1), "") && gen_seen.freq_hz == 2500);
+    assert(!strcmp(run(":SOUR:VOLT 1.5", 1), "") && gen_seen.amp_tenths_v == 15);
+    assert(!strcmp(run(":SOUR:FUNC SAW", 1), "") && gen_seen.wave == 2);
+    assert(!strcmp(run(":SOUR:FUNC P STEP", 1), "") && gen_seen.wave == 5);
+    assert(!strcmp(run(":SOUR:FUNC?", 1), "SINE\n"));
+    assert(!strcmp(run(":OUTP OFF", 1), "") && gen_seen.running == 0);
+    assert(!strcmp(run("OUTP?", 1), "1\n"));
+    assert(!strcmp(run(":SYST:ERR?", 1), "0,\"No error\"\n"));
+    run(":SOUR:VOLT 9", 1);
+    assert(!strcmp(run(":SYST:ERR?", 1), "-222,\"Data out of range\"\n"));
+    run(":SOUR:FUNC RECT", 1); // not offered by the generator
+    assert(!strcmp(run(":SYST:ERR?", 1), "-224,\"Illegal parameter value\"\n"));
+    run(":BOGUS", 1);
+    assert(!strcmp(run(":SYST:ERR?", 1), "-113,\"Undefined header\"\n"));
+    mode_is_dmm = 1;
+    run(":RUN", 1);
+    assert(!strcmp(run(":SYST:ERR?", 1), "-221,\"Settings conflict\"\n"));
+    assert(!strcmp(run(":DMM:READ?", 1), "1.234\n"));
+    assert(!strcmp(run("DMM:UNIT?", 1), "V\n"));
 
     // Upstream $-protocol commands go to the CDC handler untouched.
     static const char *const upstream[] = {
         "MODE:DCV", "MODE:SCOPE", "KEY:MENU", "GEN:?", "GEN:RUN", "GEN:FREQ:1000",
         "GEN:DUTY:?", "SCOPE:RUN", "SCOPE:TB:+", "SCOPE:FREQ?", "VER?", "UPD?", "SHOT",
-        "STREAMX", "", "UNKNOWN",
+        "STREAMX", "", "UNKNOWN", "RUNNING", "CHAN3:SCAL?",
     };
     for (unsigned i = 0; i < sizeof(upstream) / sizeof(upstream[0]); ++i) {
         run(upstream[i], 0);

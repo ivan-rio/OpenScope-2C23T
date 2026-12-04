@@ -110,6 +110,23 @@ uint8_t ui_remote_gen_wave_valid(uint8_t wave);
 #define UI_REMOTE_SETTINGS_FIELDS 7
 void ui_remote_settings(uint8_t out[UI_REMOTE_SETTINGS_FIELDS]);
 
+// SCPI helpers. Scope measurements as on screen: volts in mV, frequency in Hz;
+// *ok = 0 when there is no value (not the scope, channel off, no frame).
+enum {
+    UI_REMOTE_MEAS_VPP,
+    UI_REMOTE_MEAS_VMAX,
+    UI_REMOTE_MEAS_VMIN,
+    UI_REMOTE_MEAS_VAVG,
+    UI_REMOTE_MEAS_VRMS,
+    UI_REMOTE_MEAS_FREQ,
+};
+int32_t ui_remote_measure(uint8_t ch, uint8_t what, uint8_t *ok);
+// Microvolts per ADC count at the probe tip, for :WAV:PRE?.
+uint32_t ui_remote_uv_per_count(uint8_t ch);
+// Scope run/stop; single = one triggered capture. UI_REMOTE_OK or UI_REMOTE_WRONG_MODE.
+uint8_t ui_remote_set_running(uint8_t run, uint8_t single);
+uint32_t ui_remote_timebase_ns_per_div(void);
+
 // Scope zero calibration: the offset DAC code (bias) and the DAC codes per
 // division (rate) for each channel and range, as saved in settings.
 void ui_remote_cal_get(uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT], uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT]);
