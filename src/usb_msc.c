@@ -31,6 +31,8 @@ enum {
     USB_ISTR_RESET = 0x0400,
     USB_ISTR_SUSP = 0x0800,
     USB_ISTR_WKUP = 0x1000,
+    USB_ISTR_ERR = 0x2000,
+    USB_ISTR_PMAOVR = 0x4000,
 
     USB_CNTR_FRES = 0x0001,
     USB_CNTR_PDWN = 0x0002,
@@ -2316,6 +2318,11 @@ static uint8_t cdc_line_overflow;
 // Periodic $DMM/$SCOPE/$WAVE telemetry. A host may mute it; closing the port
 // (DTR low) or a bus reset turns it back on for the next program.
 static volatile uint8_t cdc_stream_on = 1;
+enum {
+    DIAG_RESET, DIAG_DTR_LOW, DIAG_DTR_HIGH, DIAG_SUSPEND, DIAG_WAKEUP,
+    DIAG_WRITE_TIMEOUT, DIAG_DROPPED, DIAG_RX_OVERFLOW, DIAG_USB_ERROR,
+};
+static volatile uint16_t usb_diag[USB_DIAG_COUNT];
 
 static uint32_t cdc_pause_usb_irq(void) {
     uint32_t enabled = REG32(NVIC_ISER0) & USB_IRQ_MASK;
@@ -2665,6 +2672,7 @@ static void cdc_line_end(void) {
         return;
     }
     if (overflow) {
+        ++usb_diag[DIAG_RX_OVERFLOW];
         remote_line_too_long();
         return;
     }
@@ -2758,7 +2766,7 @@ static void cdc_tx_complete(void) {
 
 void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) {
     if (!usb_cdc_is_configured()) {
-        return;
+        return; // no host: nothing is lost
     }
     uint32_t irq = cdc_pause_usb_irq();
     uint16_t free_bytes = (uint16_t)((cdc_tx_tail - cdc_tx_head - 1u) & (CDC_TX_BUF_SIZE - 1u));
@@ -2769,6 +2777,8 @@ void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) {
             cdc_tx_head = (uint16_t)((cdc_tx_head + 1u) % CDC_TX_BUF_SIZE);
         }
         cdc_pump_tx();
+    } else {
+        ++usb_diag[DIAG_DROPPED];
     }
     cdc_restore_usb_irq(irq);
 }
@@ -2797,10 +2807,90 @@ uint8_t usb_cdc_write(const uint8_t *data, uint32_t len, uint16_t timeout_ms) {
             len -= n;
             last_progress = board_millis();
         } else if ((uint32_t)(board_millis() - last_progress) >= timeout_ms) {
+            ++usb_diag[DIAG_WRITE_TIMEOUT];
             return 0;
         }
     }
     return 1;
+}
+
+void usb_diag_counters(uint16_t out[USB_DIAG_COUNT]) {
+    for (uint8_t i = 0; i < USB_DIAG_COUNT; ++i) {
+        out[i] = usb_diag[i];
+    }
+}
+
+static uint16_t loop_last_frame;
+static uint8_t loop_frame_valid;
+static uint32_t loop_sum_ms;
+static uint32_t loop_count;
+static uint16_t loop_max_ms;
+
+static uint16_t usb_frame_number(void) {
+    return (uint16_t)(USB_FNR & 0x07FFu);
+}
+
+void usb_diag_loop_mark(void) {
+    uint16_t fn;
+
+    if (!usb_ready) {
+        loop_frame_valid = 0;
+        return;
+    }
+    fn = usb_frame_number();
+    if (loop_frame_valid) {
+        uint16_t d = (uint16_t)((fn - loop_last_frame) & 0x07FFu);
+        loop_sum_ms += d;
+        ++loop_count;
+        if (d > loop_max_ms) {
+            loop_max_ms = d;
+        }
+    }
+    loop_last_frame = fn;
+    loop_frame_valid = 1;
+}
+
+// Waits until the frame number differs from `from`; 0 if no SOF arrives.
+static uint8_t usb_frame_wait_change(uint16_t from, uint16_t *now) {
+    uint32_t start = board_millis();
+
+    while ((*now = usb_frame_number()) == from) {
+        if ((uint32_t)(board_millis() - start) > 20u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void usb_diag_timing(usb_timing_t *out) {
+    uint16_t fn;
+
+    out->cpu_khz = 0;
+    out->delay1_us = 0;
+    if (usb_ready && !usb_suspended && usb_frame_wait_change(usb_frame_number(), &fn)) {
+        uint16_t target = (uint16_t)((fn + 8u) & 0x07FFu);
+        uint32_t t0 = board_cycle_counter_read();
+        uint32_t start = board_millis();
+
+        while (usb_frame_number() != target && (uint32_t)(board_millis() - start) <= 30u) {
+        }
+        if (usb_frame_number() == target) {
+            out->cpu_khz = (board_cycle_counter_read() - t0) / 8u;
+        }
+    }
+    if (out->cpu_khz) {
+        uint32_t t0 = board_cycle_counter_read();
+        delay_ms(4);
+        // cycles / kHz = ms; a quarter of that, in microseconds.
+        out->delay1_us = (board_cycle_counter_read() - t0) * 250u / out->cpu_khz;
+    }
+    out->loop_avg_x10 = loop_count ? (uint16_t)((loop_sum_ms * 10u + loop_count / 2u) / loop_count) : 0u;
+    out->loop_max_ms = loop_max_ms;
+    out->loops = loop_count;
+    loop_sum_ms = 0;
+    loop_count = 0;
+    loop_max_ms = 0;
+    loop_frame_valid = 0;
 }
 
 void usb_cdc_set_stream(uint8_t on) {
@@ -2866,8 +2956,11 @@ static void usb_handle_setup(const uint8_t *setup) {
             static const uint8_t line_coding[7] = { 0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08 };
             ep0_send(line_coding, 7, len);
         } else if (req == 0x22 || req == 0x23) {
-            if (req == 0x22 && !(value & 1u)) {
-                cdc_stream_on = 1; // port closed: the next program gets the stream
+            if (req == 0x22) {
+                ++usb_diag[(value & 1u) ? DIAG_DTR_HIGH : DIAG_DTR_LOW];
+                if (!(value & 1u)) {
+                    cdc_stream_on = 1; // port closed: the next program gets the stream
+                }
             }
             ep0_send_zlp();
         } else {
@@ -3197,8 +3290,14 @@ void USB_LP_CAN1_RX0_IRQHandler(void) {
         return;
     }
     uint8_t budget = 8;
+    // ERR and PMAOVR are latched even though they do not raise the interrupt.
+    if (USB_ISTR & (USB_ISTR_ERR | USB_ISTR_PMAOVR)) {
+        USB_ISTR = (uint16_t)~(USB_ISTR_ERR | USB_ISTR_PMAOVR);
+        ++usb_diag[DIAG_USB_ERROR];
+    }
     while (budget-- && ((istr = USB_ISTR) & (USB_ISTR_CTR | USB_ISTR_RESET | USB_ISTR_SUSP | USB_ISTR_WKUP))) {
         if (istr & USB_ISTR_RESET) {
+            ++usb_diag[DIAG_RESET];
 #if SCOPE_RATE_PROBE
             ++diag_rst;
 #endif
@@ -3211,10 +3310,12 @@ void USB_LP_CAN1_RX0_IRQHandler(void) {
             ++diag_susp;
 #endif
             USB_ISTR = (uint16_t)~USB_ISTR_SUSP;
+            if (!usb_suspended) ++usb_diag[DIAG_SUSPEND];
             usb_suspended = 1;
         }
         if (istr & USB_ISTR_WKUP) {
             USB_ISTR = (uint16_t)~USB_ISTR_WKUP;
+            ++usb_diag[DIAG_WAKEUP];
             usb_suspended = 0;
             usb_last_frame = USB_FNR & 0x07FFu;
             usb_last_frame_ticks = board_wall_cycles();

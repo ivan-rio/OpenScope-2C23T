@@ -435,6 +435,26 @@ static void cmd_gen_set(const char *arg) {
     }
 }
 
+// DIAG,<9 USB counters>,<CPU kHz>,<delay_ms(1) us>,<loop avg 0.1 ms>,<loop max ms>,<passes>
+static void cmd_diag(void) {
+    uint16_t d[USB_DIAG_COUNT];
+    usb_timing_t t;
+    char line[128];
+    char *p = put_str(line, "DIAG");
+
+    usb_diag_counters(d);
+    for (uint8_t i = 0; i < USB_DIAG_COUNT; ++i) {
+        p = put_field(p, d[i]);
+    }
+    usb_diag_timing(&t);
+    p = put_field(p, t.cpu_khz);
+    p = put_field(p, t.delay1_us);
+    p = put_field(p, t.loop_avg_x10);
+    p = put_field(p, t.loop_max_ms);
+    p = put_field(p, t.loops);
+    send_line(line, p);
+}
+
 // SETTINGS,<beep>,<display>,<start>,<sleep>,<usb>,<language>,<averaging>
 static void cmd_settings(void) {
     uint8_t v[UI_REMOTE_SETTINGS_FIELDS];
@@ -454,7 +474,7 @@ static void cmd_settings(void) {
 // instead of silence so the client does not wait for a timeout.
 static uint8_t unsupported(const char *cmd) {
     static const char *const names[] = {
-        "LOG?", "DIAG?", "CAL?", "CAL:ZERO", "CAL:ZERO?",
+        "LOG?", "CAL?", "CAL:ZERO", "CAL:ZERO?",
     };
     for (uint8_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         if (equals(cmd, names[i])) {
@@ -474,6 +494,8 @@ uint8_t remote_execute(const char *cmd) {
         cmd_state();
     } else if (equals(cmd, "SETTINGS?")) {
         cmd_settings();
+    } else if (equals(cmd, "DIAG?")) {
+        cmd_diag();
     } else if ((arg = after(cmd, "STREAM")) != 0 && (*arg == ' ' || *arg == '?')) {
         cmd_stream(arg);
     } else if (equals(cmd, "DMM?")) {

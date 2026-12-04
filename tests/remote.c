@@ -25,6 +25,16 @@ uint8_t usb_cdc_write(const uint8_t *data, uint32_t len, uint16_t timeout_ms) {
     return 1;
 }
 void usb_cdc_set_stream(uint8_t on) { stream_on = on; }
+void usb_diag_counters(uint16_t out[USB_DIAG_COUNT]) {
+    for (unsigned i = 0; i < USB_DIAG_COUNT; ++i) out[i] = (uint16_t)i;
+}
+void usb_diag_timing(usb_timing_t *t) {
+    t->cpu_khz = 240000;
+    t->delay1_us = 1000;
+    t->loop_avg_x10 = 113;
+    t->loop_max_ms = 20;
+    t->loops = 470;
+}
 uint8_t usb_cdc_stream_enabled(void) { return stream_on; }
 const uint16_t *lcd_framebuffer(void) { return framebuffer; }
 const char *dmm_value_text(void) { return "1.234"; }
@@ -112,6 +122,7 @@ int main(void) {
     assert(!strcmp(run("*IDN?", 1), "F2C23T,OpenScope-USB-3," HW_TARGET_NAME "\n"));
     assert(!strcmp(run("STATE?", 1), "STATE,0,0,1,0\n"));
     assert(!strcmp(run("SETTINGS?", 1), "SETTINGS,3,4,1,2,1,0,0\n"));
+    assert(!strcmp(run("DIAG?", 1), "DIAG,0,1,2,3,4,5,6,7,8,240000,1000,113,20,470\n"));
     assert(!strcmp(run("DMM?", 1), "DMM,1,1.234,V,1\n"));
     assert(!strcmp(run("DMM:MODE 3", 1), "OK\n") && dmm_mode_seen == 3);
     assert(!strcmp(run("DMM:MODE 99", 1), "ERR,BAD_ARG\n"));

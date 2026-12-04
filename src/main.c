@@ -202,6 +202,7 @@ int main(void) {
     uint32_t last_tick = board_millis(), last_beep = last_tick;
 
     while (1) {
+        usb_diag_loop_mark(); // DIAG? loop timing against USB SOF
         uint32_t active_start = load_counter_read();
         uint32_t now = board_millis();
         uint32_t elapsed_ms = now - last_tick;
