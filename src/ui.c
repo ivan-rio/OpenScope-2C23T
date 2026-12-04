@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include "board.h"
+#include "debuglog.h"
 #include "dmm.h"
 #include "dmm_stats.h"
 #include "dmm_text.h"
@@ -10671,6 +10672,7 @@ static uint8_t ui_handle_keys_math_menu(uint32_t events) {
 }
 
 static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
+    dlog(from_panel ? DLOG_KEY_EVENT : DLOG_KEY_REMOTE, events);
     ui.idle_ms = 0;
     ui.sleep_ms = 0;
     ui.sleep_due = 0;
@@ -11415,10 +11417,22 @@ static void ui_usb_mode_tick(uint32_t elapsed_ms) {
     usb_mode_wait_ms = usb_msc_apply_mode(want) ? 0u : USB_MODE_RETRY_MS;
 }
 
+// LOG?: one entry per change of screen or overlay.
+static void ui_log_mode(void) {
+    static uint16_t logged = 0xFFFFu;
+    uint16_t now = (uint16_t)(((uint16_t)ui.overlay << 8) | ui.mode);
+
+    if (now != logged) {
+        logged = now;
+        dlog(DLOG_MODE, now);
+    }
+}
+
 void ui_tick(uint32_t elapsed_ms) {
     uint8_t rendered = 0;
 
     ui_usb_mode_tick(elapsed_ms);
+    ui_log_mode();
 
 
     if (keys_injected) {
@@ -11739,6 +11753,7 @@ static void ui_gen_refresh(void) {
 }
 
 void ui_gen_set_output(uint8_t run) {
+    dlog(DLOG_GEN, ((uint32_t)(run ? 1u : 0u) << 16) | ui.gen_wave);
     gen_user_enabled = run ? 1u : 0u;
     gen_running = gen_user_enabled && ui.mode != UI_MODE_DMM;
     gen_apply();

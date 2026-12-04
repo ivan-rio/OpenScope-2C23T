@@ -86,7 +86,7 @@ LDFLAGS := \
 	-Wl,--gc-sections \
 	-Wl,-Map,$(BUILD)/$(PROJECT).map
 
-SRCS := src/startup.c src/board.c src/display.c src/font.c src/dmm.c src/dmm_text.c src/dmm_stats.c src/battery_calc.c src/hold_confirm.c src/ui_text.c src/ui_status.c src/scope_overlay.c src/settings.c src/fpga.c src/scope.c src/siggen.c src/fw_update.c src/screenshot.c src/w25q.c src/usb_msc.c src/remote.c src/bootloader.c src/ui.c src/main.c src/fft.c src/arb_csv.c src/gfx.c src/ui_fonts.c
+SRCS := src/startup.c src/board.c src/display.c src/font.c src/dmm.c src/dmm_text.c src/dmm_stats.c src/battery_calc.c src/hold_confirm.c src/ui_text.c src/ui_status.c src/scope_overlay.c src/settings.c src/fpga.c src/scope.c src/siggen.c src/fw_update.c src/screenshot.c src/w25q.c src/usb_msc.c src/remote.c src/debuglog.c src/bootloader.c src/ui.c src/main.c src/fft.c src/arb_csv.c src/gfx.c src/ui_fonts.c
 ifeq ($(HW_TARGET_HW40),1)
 FPGA_IMAGE := src/fpga_bitstream_hw4.c
 else
@@ -241,7 +241,7 @@ $(BUILD_ROOT)/tests/battery_calc: tests/battery_calc.c src/battery_calc.c src/ba
 	@mkdir -p $(dir $@)
 	$(CLANG) $(HOST_TEST_FLAGS) $< $(HOST_TEST_LINK) -o $@
 
-$(BUILD_ROOT)/tests/remote: tests/remote.c src/remote.c src/remote.h src/ui.h src/usb_msc.h
+$(BUILD_ROOT)/tests/remote: tests/remote.c src/remote.c src/remote.h src/debuglog.c src/debuglog.h src/ui.h src/usb_msc.h
 	@mkdir -p $(dir $@)
 	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=1 $< -o $@
 

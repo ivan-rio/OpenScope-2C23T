@@ -3,6 +3,7 @@
 #include "app_config.h"
 #include "board.h"
 #include "display.h"
+#include "debuglog.h"
 #include "dmm.h"
 #include "siggen.h"
 #include "ui.h"
@@ -435,6 +436,43 @@ static void cmd_gen_set(const char *arg) {
     }
 }
 
+// LOG? -> BIN,LOG,<bytes>,<entries>,<now ms>,<dropped>,<capacity>\n, the entries, \n.
+// An entry is 8 bytes little-endian: ms (u32), type << 24 | data (u32). Read entries are gone.
+static void cmd_log(void) {
+    char line[96];
+    char *p;
+    uint16_t count = dlog_count();
+    uint16_t dropped = dlog_take_dropped();
+    dlog_entry_t chunk[16];
+
+    p = put_str(line, "BIN,LOG,");
+    p = put_u32(p, (uint32_t)count * 8u);
+    p = put_field(p, count);
+    p = put_field(p, board_millis());
+    p = put_field(p, dropped);
+    p = put_field(p, DLOG_CAPACITY);
+    send_line(line, p);
+    while (count) {
+        uint8_t bytes[16 * 8];
+        uint16_t n = dlog_take(chunk, count > 16u ? 16u : count);
+
+        if (!n) {
+            break;
+        }
+        for (uint16_t i = 0; i < n; ++i) {
+            for (uint8_t b = 0; b < 4u; ++b) {
+                bytes[i * 8u + b] = (uint8_t)(chunk[i].ms >> (8u * b));
+                bytes[i * 8u + 4u + b] = (uint8_t)(chunk[i].word >> (8u * b));
+            }
+        }
+        if (!usb_cdc_write(bytes, (uint16_t)(n * 8u), REMOTE_WRITE_TIMEOUT_MS)) {
+            return;
+        }
+        count = (uint16_t)(count - n);
+    }
+    send_bytes("\n", 1);
+}
+
 // DIAG,<9 USB counters>,<CPU kHz>,<delay_ms(1) us>,<loop avg 0.1 ms>,<loop max ms>,<passes>
 static void cmd_diag(void) {
     uint16_t d[USB_DIAG_COUNT];
@@ -474,7 +512,7 @@ static void cmd_settings(void) {
 // instead of silence so the client does not wait for a timeout.
 static uint8_t unsupported(const char *cmd) {
     static const char *const names[] = {
-        "LOG?", "CAL?", "CAL:ZERO", "CAL:ZERO?",
+        "CAL?", "CAL:ZERO", "CAL:ZERO?",
     };
     for (uint8_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         if (equals(cmd, names[i])) {
@@ -496,6 +534,8 @@ uint8_t remote_execute(const char *cmd) {
         cmd_settings();
     } else if (equals(cmd, "DIAG?")) {
         cmd_diag();
+    } else if (equals(cmd, "LOG?")) {
+        cmd_log();
     } else if ((arg = after(cmd, "STREAM")) != 0 && (*arg == ' ' || *arg == '?')) {
         cmd_stream(arg);
     } else if (equals(cmd, "DMM?")) {

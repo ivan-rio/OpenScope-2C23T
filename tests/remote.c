@@ -1,6 +1,7 @@
 // Host test for the pc-client line protocol: reply formats, argument parsing
 // and which commands are left to the $-protocol CDC handler.
 #include "../src/remote.c"
+#include "../src/debuglog.c"
 
 #include <assert.h>
 #include <stdio.h>
@@ -16,6 +17,9 @@ static uint8_t dmm_mode_seen = 0xFF;
 static uint8_t mode_is_dmm = 1;
 static uint16_t framebuffer[LCD_WIDTH * LCD_HEIGHT];
 static uint8_t capture[2 * 2048];
+static uint32_t now_ms = 5000;
+
+uint32_t board_millis(void) { return now_ms; }
 
 uint8_t usb_cdc_write(const uint8_t *data, uint32_t len, uint16_t timeout_ms) {
     (void)timeout_ms;
@@ -119,6 +123,7 @@ static const char *run(const char *cmd, uint8_t expect_handled) {
 }
 
 int main(void) {
+    const char *hdr;
     assert(!strcmp(run("*IDN?", 1), "F2C23T,OpenScope-USB-3," HW_TARGET_NAME "\n"));
     assert(!strcmp(run("STATE?", 1), "STATE,0,0,1,0\n"));
     assert(!strcmp(run("SETTINGS?", 1), "SETTINGS,3,4,1,2,1,0,0\n"));
@@ -137,9 +142,30 @@ int main(void) {
     assert(!strcmp(run("STREAM 1", 1), "OK\n") && stream_on);
     assert(!strcmp(run("STREAM 2", 1), "ERR,BAD_ARG\n"));
 
+    // LOG?: an empty log, then two entries in order, then a full ring.
+    assert(!strcmp(run("LOG?", 1), "BIN,LOG,0,0,5000,0,128\n\n"));
+    now_ms = 100;
+    dlog(DLOG_BOOT, 0);
+    now_ms = 0x01020304;
+    dlog(DLOG_MODE, 0x0201);
+    now_ms = 6000;
+    run("LOG?", 1);
+    hdr = "BIN,LOG,16,2,6000,0,128\n";
+    assert(!strncmp(out, hdr, strlen(hdr)) && out_len == strlen(hdr) + 16u + 1u);
+    {
+        static const uint8_t want[16] = {100, 0, 0, 0, 0, 0, 0, 1, 4, 3, 2, 1, 1, 2, 0, 7};
+        assert(!memcmp(out + strlen(hdr), want, sizeof(want)) && out[out_len - 1] == '\n');
+    }
+    for (unsigned i = 0; i < DLOG_CAPACITY + 5u; ++i) dlog(DLOG_USB, i);
+    run("LOG?", 1);
+    hdr = "BIN,LOG,1024,128,6000,5,128\n";
+    assert(!strncmp(out, hdr, strlen(hdr)) && out_len == strlen(hdr) + 1024u + 1u);
+    assert((uint8_t)out[strlen(hdr) + 4] == 5u); // the oldest kept entry is number 5
+    assert(dlog_count() == 0);
+
     // SCREEN?: header, 153600 bytes, newline.
     run("SCREEN?", 1);
-    const char *hdr = "BIN,SCREEN,153600,320,240,RGB565LE\n";
+    hdr = "BIN,SCREEN,153600,320,240,RGB565LE\n";
     assert(!strncmp(out, hdr, strlen(hdr)));
     assert(out_len == strlen(hdr) + 153600u + 1u && out[out_len - 1] == '\n');
 
@@ -180,7 +206,6 @@ int main(void) {
     assert(!strcmp(run("CAL?", 1), "ERR,UNSUPPORTED\n"));
     assert(!strcmp(run("CAL:SET 1,2,3", 1), "ERR,UNSUPPORTED\n"));
     assert(!strcmp(run(":MEAS:VPP? CHAN1", 1), "ERR,UNSUPPORTED\n"));
-    assert(!strcmp(run("LOG?", 1), "ERR,UNSUPPORTED\n"));
 
     // Upstream $-protocol commands go to the CDC handler untouched.
     static const char *const upstream[] = {

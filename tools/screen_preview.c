@@ -33,6 +33,7 @@ static uint8_t charging;
 uint8_t battery_is_charging(void) { return charging; }
 uint8_t usb_cdc_is_configured(void) { return charging; }
 uint8_t usb_cdc_stream_enabled(void) { return 1; }
+void dlog(uint8_t type, uint32_t data) { (void)type; (void)data; }
 uint8_t usb_msc_mode(void) { return 0; }
 uint8_t usb_msc_apply_mode(uint8_t mode) { (void)mode; return 1; }
 
