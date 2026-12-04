@@ -105,6 +105,37 @@ uint8_t ui_remote_gen_set(const ui_remote_gen_t *g) {
     return g->amp_tenths_v > 33u ? UI_REMOTE_OUT_OF_RANGE : UI_REMOTE_OK;
 }
 uint8_t ui_remote_gen_wave_valid(uint8_t wave) { return wave != 1u; }
+static uint16_t cal_bias[2][SETTINGS_SCOPE_RANGE_COUNT];
+static uint16_t cal_rate[2][SETTINGS_SCOPE_RANGE_COUNT];
+static uint8_t cal_busy;
+void ui_remote_cal_get(uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT], uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT]) {
+    memcpy(bias, cal_bias, sizeof(cal_bias));
+    memcpy(rate, cal_rate, sizeof(cal_rate));
+}
+uint8_t ui_remote_cal_set(const uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT],
+                          const uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT]) {
+    if (cal_busy) return UI_REMOTE_BUSY;
+    for (unsigned ch = 0; ch < 2; ++ch)
+        for (unsigned r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r)
+            if (bias[ch][r] > 4095u || !rate[ch][r] || rate[ch][r] > 4095u) return UI_REMOTE_OUT_OF_RANGE;
+    memcpy(cal_bias, bias, sizeof(cal_bias));
+    memcpy(cal_rate, rate, sizeof(cal_rate));
+    return UI_REMOTE_OK;
+}
+uint8_t ui_remote_cal_zero_start(void) {
+    if (cal_busy) return UI_REMOTE_BUSY;
+    if (mode_is_dmm) return UI_REMOTE_WRONG_MODE;
+    cal_busy = 1;
+    return UI_REMOTE_OK;
+}
+void ui_remote_cal_zero_status(ui_remote_cal_status_t *st) {
+    memset(st, 0, sizeof(*st));
+    st->state = cal_busy ? UI_CAL_ZERO_RUNNING : UI_CAL_ZERO_DONE;
+    st->range = 4;
+    st->error_mask = 2;
+    st->before_x10[0][0] = -123;
+    st->after_x10[1][8] = 7;
+}
 void ui_remote_settings(uint8_t out[UI_REMOTE_SETTINGS_FIELDS]) {
     static const uint8_t v[UI_REMOTE_SETTINGS_FIELDS] = {3, 4, 1, 2, 1, 0, 0};
     memcpy(out, v, sizeof(v));
@@ -203,8 +234,39 @@ int main(void) {
     assert(!strcmp(run("GEN 1,2,-5,25,20", 1), "ERR,BAD_ARG\n"));
 
     // Fork commands not in this firmware fail fast.
-    assert(!strcmp(run("CAL?", 1), "ERR,UNSUPPORTED\n"));
-    assert(!strcmp(run("CAL:SET 1,2,3", 1), "ERR,UNSUPPORTED\n"));
+    // CAL?, CAL:SET, CAL:ZERO, CAL:ZERO?
+    {
+        char set[400] = "CAL:SET ";
+        char want[400] = "CAL";
+        for (unsigned i = 0; i < 36; ++i) {
+            char num[16];
+            snprintf(num, sizeof(num), "%s%u", i ? "," : "", i < 18 ? 2000u + i : 100u + i);
+            strcat(set, num);
+            snprintf(num, sizeof(num), ",%u", i < 18 ? 2000u + i : 100u + i);
+            strcat(want, num);
+        }
+        strcat(want, "\n");
+        assert(!strcmp(run(set, 1), "OK\n"));
+        assert(cal_bias[0][0] == 2000 && cal_bias[1][8] == 2017 && cal_rate[0][0] == 118 && cal_rate[1][8] == 135);
+        assert(!strcmp(run("CAL?", 1), want));
+        assert(!strcmp(run("CAL:SET 1,2,3", 1), "ERR,BAD_ARG\n"));
+        set[8] = '9'; set[9] = '0'; set[10] = '0'; set[11] = '0'; // first bias 9000
+        assert(!strcmp(run(set, 1), "ERR,OUT_OF_RANGE\n"));
+        mode_is_dmm = 1;
+        assert(!strcmp(run("CAL:ZERO", 1), "ERR,NOT_IN_SCOPE\n"));
+        mode_is_dmm = 0;
+        assert(!strcmp(run("CAL:ZERO", 1), "OK\n"));
+        assert(!strcmp(run("CAL:ZERO", 1), "ERR,BUSY\n"));
+        assert(!strcmp(run("CAL:SET 1,2,3", 1), "ERR,BAD_ARG\n"));
+        assert(!strncmp(run("CAL:ZERO?", 1), "CALZERO,1,4,2,-123,0,", 21));
+        cal_busy = 0;
+        const char *z = run("CAL:ZERO?", 1);
+        assert(!strncmp(z, "CALZERO,2,4,2,-123,", 19) && !strcmp(z + strlen(z) - 3, ",7\n"));
+        unsigned commas = 0;
+        for (const char *c = z; *c; ++c) commas += *c == ',';
+        assert(commas == 39);
+        mode_is_dmm = 1;
+    }
     assert(!strcmp(run(":MEAS:VPP? CHAN1", 1), "ERR,UNSUPPORTED\n"));
 
     // Upstream $-protocol commands go to the CDC handler untouched.

@@ -342,6 +342,8 @@ static struct {
     uint16_t delay_ms, age_ms, result_ms;
     uint8_t range, done, arm, failed;
 } scope_cal;
+// What CAL:ZERO? reports about the last auto-zero, from the panel or the PC.
+static ui_remote_cal_status_t scope_cal_report;
 static uint8_t scope_auto_time_active;
 static uint8_t scope_auto_time_mask;
 static uint8_t scope_auto_time_steps_left;
@@ -9317,8 +9319,21 @@ static void scope_auto_zero_begin(uint8_t mask) {
     scope_auto_zero_active = 1;
     for (unsigned ch = 0; ch < 2; ++ch)
         for (unsigned r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r)
+            scope_cal_report.before_x10[ch][r] = scope_cal_report.after_x10[ch][r] = 0;
+    scope_cal_report.state = UI_CAL_ZERO_RUNNING;
+    scope_cal_report.range = 0;
+    scope_cal_report.error_mask = 0;
+    dlog(DLOG_CAL, (1u << 16) | scope_auto_zero_mask);
+    for (unsigned ch = 0; ch < 2; ++ch)
+        for (unsigned r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r)
             scope_cal.bias[ch][r] = ui_settings.scope_bias[ch][r];
     scope_cal_start_range();
+}
+
+static void scope_cal_note_cancel(void) {
+    scope_cal_report.state = UI_CAL_ZERO_CANCELLED;
+    scope_cal_report.error_mask = 0;
+    dlog(DLOG_CAL, (0x14u << 16) | ((uint32_t)scope_cal_report.range << 8));
 }
 
 static void scope_cal_finish(uint8_t ok) {
@@ -9334,6 +9349,11 @@ static void scope_cal_finish(uint8_t ok) {
     }
     scope_cal.failed = !ok;
     scope_cal.result_ms = 1800;
+    scope_cal_report.state = ok ? UI_CAL_ZERO_DONE : UI_CAL_ZERO_FAILED;
+    scope_cal_report.range = scope_cal.range < SETTINGS_SCOPE_RANGE_COUNT ? scope_cal.range
+                                                                         : SETTINGS_SCOPE_RANGE_COUNT - 1u;
+    dlog(DLOG_CAL, ((ok ? 0x12u : 0x13u) << 16) | ((uint32_t)scope_cal_report.range << 8) |
+                       scope_cal_report.error_mask);
     scope_apply_settings_keep_frame(!ui.running && scope_frame_valid);
 }
 
@@ -9348,19 +9368,31 @@ static int scope_cal_measure(unsigned ch) {
         if (s < low) low = s;
         if (s > high) high = s;
     }
-    if (high - low > 24) return -1;
+    if (high - low > 24) {
+        scope_cal_report.error_mask |= (uint8_t)(1u << ch);
+        return -1;
+    }
     int32_t err = (int32_t)((sum * 256u + N/2) / N) - 128*256;
     uint16_t mag = (uint16_t)(err < 0 ? -err : err);
     uint16_t *bias = &scope_cal.bias[ch][scope_cal.range];
+    int16_t err_x10 = (int16_t)(err * 10 / 256);
+    if (scope_cal.search[ch].error == UINT16_MAX) {
+        scope_cal_report.before_x10[ch][scope_cal.range] = err_x10; // first look: the stored code
+    }
     if (mag < scope_cal.search[ch].error) {
         scope_cal.search[ch].error = mag;
         scope_cal.search[ch].best = *bias;
+        scope_cal_report.after_x10[ch][scope_cal.range] = err_x10;
     }
     if (err > 0) scope_cal.search[ch].hi = (int16_t)*bias - 1;
     else scope_cal.search[ch].lo = (int16_t)*bias + 1;
     if (mag <= 32u || scope_cal.search[ch].lo > scope_cal.search[ch].hi) {
         *bias = scope_cal.search[ch].best;
-        return scope_cal.search[ch].error <= 256u ? 1 : -1;
+        if (scope_cal.search[ch].error > 256u) {
+            scope_cal_report.error_mask |= (uint8_t)(1u << ch);
+            return -1;
+        }
+        return 1;
     }
     *bias = (uint16_t)((scope_cal.search[ch].lo + scope_cal.search[ch].hi) / 2);
     return 0;
@@ -9368,6 +9400,7 @@ static int scope_cal_measure(unsigned ch) {
 
 static uint8_t scope_auto_zero_tick(uint32_t elapsed_ms) {
     if (elapsed_ms >= (uint32_t)(4000 - scope_cal.age_ms)) {
+        scope_cal_report.error_mask |= (uint8_t)(3u & ~scope_cal.done); // never settled
         scope_cal_finish(0);
         return 1;
     }
@@ -9391,8 +9424,14 @@ static uint8_t scope_auto_zero_tick(uint32_t elapsed_ms) {
         if (result > 0) scope_cal.done |= (uint8_t)(1u << ch);
     }
     if (scope_cal.done == 3) {
-        if (++scope_cal.range == SETTINGS_SCOPE_RANGE_COUNT) scope_cal_finish(1);
-        else scope_cal_start_range();
+        dlog(DLOG_CAL, (2u << 16) | ((uint32_t)scope_cal.range << 8));
+        scope_cal_report.range = scope_cal.range;
+        if (++scope_cal.range == SETTINGS_SCOPE_RANGE_COUNT) {
+            scope_cal_finish(1);
+        } else {
+            scope_cal_report.range = scope_cal.range;
+            scope_cal_start_range();
+        }
         return 1;
     }
     uint16_t dac[2];
@@ -10681,6 +10720,7 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
     if (scope_auto_zero_active && ui.mode == UI_MODE_SCOPE) {
         if (events & KEY_MENU) {
             scope_cal_finish(0);
+            scope_cal_note_cancel();
             scope_cal.result_ms = 0;
             ui_render();
         }
@@ -11676,6 +11716,7 @@ void ui_set_main_mode(uint8_t mode) {
     if (ui.mode != mode) {
         if (scope_auto_zero_active) {
             scope_cal_finish(0);
+            scope_cal_note_cancel();
             scope_cal.result_ms = 0;
         }
         ui_direct_mode(mode);
@@ -11964,6 +12005,75 @@ uint8_t ui_remote_scope_cfg_set(const int16_t v[UI_REMOTE_CFG_FIELDS]) {
     ui_note_runtime_settings();
     ui_render_mode_content();
     return UI_REMOTE_OK;
+}
+
+void ui_remote_cal_get(uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT], uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT]) {
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        for (uint8_t r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r) {
+            bias[ch][r] = ui_settings.scope_bias[ch][r];
+            rate[ch][r] = ui_settings.scope_bias_rate[ch][r];
+        }
+    }
+}
+
+uint8_t ui_remote_cal_set(const uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT],
+                          const uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT]) {
+    if (scope_auto_zero_active) {
+        return UI_REMOTE_BUSY;
+    }
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        for (uint8_t r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r) {
+            if (bias[ch][r] > 4095u || !rate[ch][r] || rate[ch][r] > 4095u) {
+                return UI_REMOTE_OUT_OF_RANGE;
+            }
+        }
+    }
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        uint8_t bias_changed = 0, rate_changed = 0;
+        for (uint8_t r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r) {
+            bias_changed |= ui_settings.scope_bias[ch][r] != bias[ch][r];
+            rate_changed |= ui_settings.scope_bias_rate[ch][r] != rate[ch][r];
+            ui_settings.scope_bias[ch][r] = bias[ch][r];
+            ui_settings.scope_bias_rate[ch][r] = rate[ch][r];
+        }
+        // Written values count as a calibration; unchanged ones keep their origin.
+        if (bias_changed) ui_settings.scope_bias_source[ch] = SETTINGS_BIAS_CALIBRATED;
+#if HW_TARGET_HW40
+        if (rate_changed) ui_settings.scope_scale_source[ch] = SETTINGS_BIAS_CALIBRATED;
+#else
+        (void)rate_changed;
+#endif
+    }
+    settings_note(&ui_settings);
+    settings_flush();
+    if (ui.mode == UI_MODE_SCOPE) {
+        scope_apply_settings_keep_frame(!ui.running && scope_frame_valid);
+        ui_render_mode_content();
+    }
+    return UI_REMOTE_OK;
+}
+
+uint8_t ui_remote_cal_zero_start(void) {
+    if (scope_auto_zero_active) {
+        return UI_REMOTE_BUSY;
+    }
+    if (ui.mode != UI_MODE_SCOPE || ui.overlay != UI_OVERLAY_NONE || !scope_hw_enabled()) {
+        return UI_REMOTE_WRONG_MODE;
+    }
+    scope_auto_zero_begin(3u);
+    if (!scope_auto_zero_active) {
+        return UI_REMOTE_WRONG_MODE;
+    }
+    ui_render();
+    return UI_REMOTE_OK;
+}
+
+void ui_remote_cal_zero_status(ui_remote_cal_status_t *out) {
+    *out = scope_cal_report;
+    // Stopped some other way (manual zero shift, scope reset): not a result.
+    if (out->state == UI_CAL_ZERO_RUNNING && !scope_auto_zero_active) {
+        out->state = UI_CAL_ZERO_CANCELLED;
+    }
 }
 
 void ui_remote_settings(uint8_t out[UI_REMOTE_SETTINGS_FIELDS]) {

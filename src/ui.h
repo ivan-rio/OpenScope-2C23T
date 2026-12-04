@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "dmm.h"
+#include "settings.h"
 
 void ui_init(void);
 void ui_handle_keys(uint32_t events);
@@ -88,6 +89,7 @@ enum {
     UI_REMOTE_OK = 0,
     UI_REMOTE_WRONG_MODE = 1,
     UI_REMOTE_OUT_OF_RANGE = 2,
+    UI_REMOTE_BUSY = 3,
 };
 
 void ui_remote_keepalive(void);
@@ -107,3 +109,31 @@ uint8_t ui_remote_gen_wave_valid(uint8_t wave);
 // This firmware has no language or scope-averaging setting: both read 0.
 #define UI_REMOTE_SETTINGS_FIELDS 7
 void ui_remote_settings(uint8_t out[UI_REMOTE_SETTINGS_FIELDS]);
+
+// Scope zero calibration: the offset DAC code (bias) and the DAC codes per
+// division (rate) for each channel and range, as saved in settings.
+void ui_remote_cal_get(uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT], uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT]);
+// UI_REMOTE_OK, UI_REMOTE_OUT_OF_RANGE (bias > 4095, rate 0 or > 4095) or UI_REMOTE_BUSY.
+uint8_t ui_remote_cal_set(const uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT],
+                          const uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT]);
+// Starts the scope's auto-zero of every range on both channels (inputs grounded).
+// UI_REMOTE_OK, UI_REMOTE_WRONG_MODE (not the plain scope screen) or UI_REMOTE_BUSY.
+uint8_t ui_remote_cal_zero_start(void);
+
+enum {
+    UI_CAL_ZERO_NONE = 0,
+    UI_CAL_ZERO_RUNNING = 1,
+    UI_CAL_ZERO_DONE = 2,      // saved
+    UI_CAL_ZERO_FAILED = 3,    // noisy or unreachable zero; nothing saved
+    UI_CAL_ZERO_CANCELLED = 4, // MENU, a mode change or a manual zero shift
+};
+typedef struct {
+    uint8_t state;      // UI_CAL_ZERO_*
+    uint8_t range;      // range being (or last) calibrated
+    uint8_t error_mask; // bit 0 CH1, bit 1 CH2: channels that failed
+    // Mean of a flat capture minus mid-scale (128), in 0.1 ADC counts:
+    // at the stored code before the search, and at the code chosen.
+    int16_t before_x10[2][SETTINGS_SCOPE_RANGE_COUNT];
+    int16_t after_x10[2][SETTINGS_SCOPE_RANGE_COUNT];
+} ui_remote_cal_status_t;
+void ui_remote_cal_zero_status(ui_remote_cal_status_t *out);

@@ -506,21 +506,91 @@ static void cmd_settings(void) {
     send_line(line, p);
 }
 
+// --- scope zero calibration ---------------------------------------------------
+
+// CAL,<bias CH1 x9>,<bias CH2 x9>,<rate CH1 x9>,<rate CH2 x9> (DAC codes 0..4095)
+static void cmd_cal_get(void) {
+    uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT];
+    uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT];
+    char line[200];
+    char *p = put_str(line, "CAL");
+
+    ui_remote_cal_get(bias, rate);
+    for (uint8_t t = 0; t < 2u; ++t) {
+        for (uint8_t ch = 0; ch < 2u; ++ch) {
+            for (uint8_t r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r) {
+                p = put_field(p, t ? rate[ch][r] : bias[ch][r]);
+            }
+        }
+    }
+    send_line(line, p);
+}
+
+// CAL:SET <36 numbers in the order of CAL?>
+static void cmd_cal_set(const char *arg) {
+    int32_t v[4u * SETTINGS_SCOPE_RANGE_COUNT];
+    uint16_t bias[2][SETTINGS_SCOPE_RANGE_COUNT];
+    uint16_t rate[2][SETTINGS_SCOPE_RANGE_COUNT];
+    uint8_t r;
+
+    if (!parse_list(arg, v, (uint8_t)(4u * SETTINGS_SCOPE_RANGE_COUNT), 0)) {
+        reply_err("BAD_ARG");
+        return;
+    }
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        for (uint8_t i = 0; i < SETTINGS_SCOPE_RANGE_COUNT; ++i) {
+            int32_t b = v[ch * SETTINGS_SCOPE_RANGE_COUNT + i];
+            int32_t k = v[(2u + ch) * SETTINGS_SCOPE_RANGE_COUNT + i];
+            bias[ch][i] = (uint16_t)(b > 65535 ? 65535 : b);
+            rate[ch][i] = (uint16_t)(k > 65535 ? 65535 : k);
+        }
+    }
+    r = ui_remote_cal_set(bias, rate);
+    if (r == UI_REMOTE_OK) {
+        reply_text("OK");
+    } else {
+        reply_err(r == UI_REMOTE_BUSY ? "BUSY" : "OUT_OF_RANGE");
+    }
+}
+
+static void cmd_cal_zero(void) {
+    uint8_t r = ui_remote_cal_zero_start();
+
+    if (r == UI_REMOTE_OK) {
+        reply_text("OK");
+    } else {
+        reply_err(r == UI_REMOTE_BUSY ? "BUSY" : "NOT_IN_SCOPE");
+    }
+}
+
+// CALZERO,<state>,<range>,<failed channels>,<before CH1 x9>,<before CH2 x9>,<after CH1 x9>,<after CH2 x9>
+static void cmd_cal_zero_status(void) {
+    ui_remote_cal_status_t st;
+    char line[320]; // 36 values of up to 7 characters
+    char *p = put_str(line, "CALZERO");
+
+    ui_remote_cal_zero_status(&st);
+    p = put_field(p, st.state);
+    p = put_field(p, st.range);
+    p = put_field(p, st.error_mask);
+    for (uint8_t t = 0; t < 2u; ++t) {
+        for (uint8_t ch = 0; ch < 2u; ++ch) {
+            for (uint8_t r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r) {
+                p = put_str(p, ",");
+                p = put_i32(p, t ? st.after_x10[ch][r] : st.before_x10[ch][r]);
+            }
+        }
+    }
+    send_line(line, p);
+}
+
 // --- dispatcher -------------------------------------------------------------
 
 // Fork commands that this firmware does not have (yet). They get an error
 // instead of silence so the client does not wait for a timeout.
 static uint8_t unsupported(const char *cmd) {
-    static const char *const names[] = {
-        "CAL?", "CAL:ZERO", "CAL:ZERO?",
-    };
-    for (uint8_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-        if (equals(cmd, names[i])) {
-            return 1;
-        }
-    }
-    // CAL:SET, and SCPI (":MEAS:VPP?", "*OPC?", ...).
-    return after(cmd, "CAL:SET ") || cmd[0] == ':' || cmd[0] == '*';
+    // SCPI (":MEAS:VPP?", "*OPC?", ...).
+    return cmd[0] == ':' || cmd[0] == '*';
 }
 
 uint8_t remote_execute(const char *cmd) {
@@ -536,6 +606,14 @@ uint8_t remote_execute(const char *cmd) {
         cmd_diag();
     } else if (equals(cmd, "LOG?")) {
         cmd_log();
+    } else if (equals(cmd, "CAL?")) {
+        cmd_cal_get();
+    } else if ((arg = after(cmd, "CAL:SET ")) != 0) {
+        cmd_cal_set(arg);
+    } else if (equals(cmd, "CAL:ZERO")) {
+        cmd_cal_zero();
+    } else if (equals(cmd, "CAL:ZERO?")) {
+        cmd_cal_zero_status();
     } else if ((arg = after(cmd, "STREAM")) != 0 && (*arg == ' ' || *arg == '?')) {
         cmd_stream(arg);
     } else if (equals(cmd, "DMM?")) {
