@@ -5,3 +5,4 @@ dist/
 *.elf
 *.map
 *.o
+build-zig-hw4/
