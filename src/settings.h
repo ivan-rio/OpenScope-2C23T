@@ -12,6 +12,7 @@ enum {
     SETTINGS_START_COUNT,
     SETTINGS_LEVEL_COUNT = 5,
     SETTINGS_SLEEP_COUNT = 4,
+    SETTINGS_USB_COUNT = 3, // 0 = DISK+COM, 1 = COM only, 2 = DISK only
     SETTINGS_SCOPE_CHANNEL_COUNT = 2,
     SETTINGS_SCOPE_RANGE_COUNT = 9,
     SETTINGS_SCOPE_TIMEBASE_DEFAULT = SCOPE_TIMEBASE_DEFAULT,
@@ -51,6 +52,7 @@ typedef struct {
     uint8_t startup_screen;
     uint8_t last_screen;
     uint8_t sleep_enabled;
+    uint8_t usb_mode;            // SETTINGS_USB_COUNT values, see usb_msc_set_mode()
     uint8_t scope_timebase;
     uint8_t scope_display;
     uint8_t scope_cursor_mode;
@@ -105,6 +107,8 @@ typedef struct {
 } settings_state_t;
 
 uint8_t settings_load(settings_state_t *settings);
+// The saved USB mode, for usb_msc_init() before the UI has loaded the settings.
+uint8_t settings_usb_mode(void);
 void settings_note(const settings_state_t *settings);
 uint8_t settings_load_dmm_mode(uint8_t *mode);
 void settings_note_dmm_mode(uint8_t mode);

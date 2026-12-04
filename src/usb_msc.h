@@ -16,6 +16,18 @@ typedef void (*boot_export_progress_fn_t)(uint8_t percent);
 
 void usb_msc_init(void);
 void usb_msc_set_enabled(uint8_t enabled);
+
+enum {
+    USB_MODE_COMBO = 0, // drive + COM port
+    USB_MODE_COM = 1,   // COM port only
+    USB_MODE_DISK = 2,  // drive only
+    USB_MODE_COUNT = 3,
+};
+// Before usb_msc_init(): the interface set to enumerate with.
+void usb_msc_set_mode(uint8_t mode);
+uint8_t usb_msc_mode(void);
+// At run time: re-enumerate; 0 = drive busy, try again later.
+uint8_t usb_msc_apply_mode(uint8_t mode);
 void usb_msc_poll(void);
 uint8_t usb_msc_storage_begin(void);
 void usb_msc_storage_end(void);

@@ -194,6 +194,19 @@ static void test_stock_baseline_seed(void) {
     settings_flush();
     assert(settings_load(&s) && s.scope_bias_source[1] == SETTINGS_BIAS_CALIBRATED);
     assert(!stock_reads && s.scope_bias_source[0] == SETTINGS_BIAS_STOCK && s.scope_bias[1][8] == 4095);
+    // Settings -> USB survives a reload, and every write is still SETTINGS_WRITE_BYTES long.
+    assert(s.usb_mode == 0 && settings_usb_mode() == 0);
+    uint32_t before_usb = settings_first_free_addr();
+    s.usb_mode = 2;
+    settings_note(&s);
+    assert(settings_dirty);
+    settings_flush();
+    assert(settings_first_free_addr() == before_usb + SETTINGS_WRITE_BYTES);
+    assert(settings_load(&s) && s.usb_mode == 2 && settings_usb_mode() == 2);
+    s.usb_mode = 0;
+    settings_note(&s);
+    settings_flush();
+    assert(settings_load(&s) && s.usb_mode == 0);
 #if HW_TARGET_HW40
     for (unsigned ch = 0; ch < 2; ++ch) {
         assert(s.scope_scale_source[ch] == SETTINGS_BIAS_STOCK);

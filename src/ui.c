@@ -441,6 +441,7 @@ static void ui_settings_copy(settings_state_t *dst, const settings_state_t *src)
     dst->startup_screen = src->startup_screen;
     dst->last_screen = src->last_screen;
     dst->sleep_enabled = src->sleep_enabled;
+    dst->usb_mode = src->usb_mode;
     dst->scope_timebase = src->scope_timebase;
     dst->scope_display = src->scope_display;
     dst->scope_cursor_mode = src->scope_cursor_mode;
@@ -528,10 +529,11 @@ enum {
     SETTINGS_ROW_DISPLAY = 1,
     SETTINGS_ROW_START = 2,
     SETTINGS_ROW_SLEEP = 3,
-    SETTINGS_ROW_BOOT_EXPORT = 4,
-    SETTINGS_ROW_RESET = 5,
-    SETTINGS_ROW_INFO = 6,
-    SETTINGS_ROW_COUNT = 7,
+    SETTINGS_ROW_USB = 4,
+    SETTINGS_ROW_BOOT_EXPORT = 5,
+    SETTINGS_ROW_RESET = 6,
+    SETTINGS_ROW_INFO = 7,
+    SETTINGS_ROW_COUNT = 8,
     SETTINGS_SELECTABLE_COUNT = SETTINGS_ROW_INFO,
     SETTINGS_BOOT_EXPORT_ROW = SETTINGS_ROW_BOOT_EXPORT,
     SETTINGS_GRID_COLUMNS = 3,
@@ -7293,6 +7295,10 @@ static const char *settings_value_text(uint8_t row, char out[12]) {
         uint8_t sleep = ui_settings.sleep_enabled < SETTINGS_SLEEP_COUNT ? ui_settings.sleep_enabled : 0u;
         return sleep_labels[sleep];
     }
+    if (row == SETTINGS_ROW_USB) {
+        static const char *const usb_labels[SETTINGS_USB_COUNT] = {"DISK+COM", "COM", "DISK"};
+        return usb_labels[ui_settings.usb_mode < SETTINGS_USB_COUNT ? ui_settings.usb_mode : 0u];
+    }
     if (row == SETTINGS_BOOT_EXPORT_ROW) {
         return "EXPORT";
     }
@@ -7573,10 +7579,11 @@ static void draw_settings_reset_overlay(void) {
 // ---------------------------------------------------------------------------
 
 static const char *const settings_tile_labels[] = {
-    "Beep", "Display", "Start", "Sleep", "Bootloader", "Reset",
+    "Beep", "Display", "Start", "Sleep", "USB", "Bootloader", "Reset",
 };
+// There is no medium USB glyph; the small one is centred in the icon box.
 static const char *const settings_tile_icons[] = {
-    ICON_BEEP_MD, ICON_DISPLAY_MD, ICON_START_MD, ICON_SLEEP_MD, ICON_EXPORT_MD, ICON_RESET_MD,
+    ICON_BEEP_MD, ICON_DISPLAY_MD, ICON_START_MD, ICON_SLEEP_MD, ICON_USB_SM, ICON_EXPORT_MD, ICON_RESET_MD,
 };
 
 // Sentence case for the upper-case setting values: "MEDIUM" -> "Medium".
@@ -7593,6 +7600,10 @@ static void settings_display_value(uint8_t row, char out[16]) {
                 return;
             }
         }
+    }
+    if (row == SETTINGS_ROW_USB) {
+        ui_text_copy(out, settings_value_text(row, scratch), 16);
+        return;
     }
     if (row == SETTINGS_BOOT_EXPORT_ROW) {
         ui_text_copy(out, "Export", 16);
@@ -7626,7 +7637,8 @@ static void draw_settings_tile(uint8_t row, uint16_t x, uint16_t y, uint16_t w, 
         gfx_round_rect(x, y, w, h, 12, bg, D_BG);
     }
     gfx_round_rect((uint16_t)(x + 9u), (uint16_t)(y + 9u), 24, 24, 7, selected ? accent : tint, bg);
-    gfx_text((int16_t)(x + 13u), (int16_t)(y + 13u), &font_icons, settings_tile_icons[row],
+    uint16_t icon_inset = row == SETTINGS_ROW_USB ? 15u : 13u;
+    gfx_text((int16_t)(x + icon_inset), (int16_t)(y + icon_inset), &font_icons, settings_tile_icons[row],
              selected ? D_BG : accent, selected ? accent : tint);
     gfx_text((int16_t)(x + 39u), (int16_t)(y + 14u), &font_small, settings_tile_labels[row], D_MUTED, bg);
 
@@ -7653,21 +7665,18 @@ static void draw_settings_tile(uint8_t row, uint16_t x, uint16_t y, uint16_t w, 
 static void draw_settings_info(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     char storage[20];
     char volts[12];
-    uint16_t tw;
-    int16_t right = (int16_t)(x + w - 12u);
+    int16_t right = (int16_t)(x + w - 10u);
     int16_t tx;
 
     gfx_round_rect(x, y, w, h, 12, D_CARD, D_BG);
-    gfx_round_rect((uint16_t)(x + 9u), (uint16_t)(y + (h - 24u) / 2u), 24, 24, 7, D_TRACK, D_CARD);
-    gfx_text((int16_t)(x + 13u), (int16_t)(y + (h - 24u) / 2u + 4u), &font_icons, ICON_INFO_MD, D_SUB, D_TRACK);
-    tx = gfx_text((int16_t)(x + 42u), (int16_t)(y + 8u), &font_small, "Firmware", D_MUTED, D_CARD);
+    tx = gfx_text((int16_t)(x + 10u), (int16_t)(y + 7u), &font_small, "Firmware", D_MUTED, D_CARD);
     {
         int16_t left;
         uint16_t pw = (uint16_t)(gfx_text_width(&font_small, hardware_revision_text()) + 12u);
-        dmm_draw_pill((int16_t)(tx + 6 + (int16_t)pw), (uint16_t)(y + 7u), hardware_revision_text(),
+        dmm_draw_pill((int16_t)(tx + 6 + (int16_t)pw), (uint16_t)(y + 6u), hardware_revision_text(),
                       D_SETTINGS_TINT, D_SETTINGS, D_CARD, &left);
     }
-    gfx_text((int16_t)(x + 42u), (int16_t)(y + 21u), &font_medium, FIRMWARE_VERSION_TEXT, D_TEXT, D_CARD);
+    gfx_text((int16_t)(x + 10u), (int16_t)(y + 20u), &font_medium, FIRMWARE_VERSION_TEXT, D_TEXT, D_CARD);
 
 #if BATTERY_REF_PROBE
     // Test build: the battery measured against VINTRV next to the ratiometric value.
@@ -7687,15 +7696,12 @@ static void draw_settings_info(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
         ui_text_append(storage, " MB free", sizeof(storage));
     }
 #endif
-    gfx_text_right(right, (int16_t)(y + 21u), &font_small, storage, D_SUB, D_CARD);
-    gfx_text_right(right, (int16_t)(y + 8u), &font_small, right_label, D_MUTED, D_CARD);
-
+    // Bottom line: battery on the left, the drive (or the reference) on the right.
+    (void)right_label;
     format_millivolts(battery_millivolts(), volts);
-    tw = gfx_text_width(&font_small, storage);
-    if (tw < gfx_text_width(&font_small, right_label)) tw = gfx_text_width(&font_small, right_label);
-    right = (int16_t)(right - (int16_t)tw - 12);
-    gfx_text_right(right, (int16_t)(y + 21u), &font_small, volts, D_SUB, D_CARD);
-    gfx_text_right(right, (int16_t)(y + 8u), &font_small, "Battery", D_MUTED, D_CARD);
+    tx = gfx_text((int16_t)(x + 10u), (int16_t)(y + h - 17u), &font_small, "Battery", D_MUTED, D_CARD);
+    gfx_text((int16_t)(tx + 5), (int16_t)(y + h - 17u), &font_small, volts, D_SUB, D_CARD);
+    gfx_text_right(right, (int16_t)(y + h - 17u), &font_small, storage, D_SUB, D_CARD);
 }
 
 static void draw_settings_menu(void) {
@@ -7706,7 +7712,8 @@ static void draw_settings_menu(void) {
         uint8_t line = (uint8_t)(row / SETTINGS_GRID_COLUMNS);
         draw_settings_tile(row, (uint16_t)(8u + col * 103u), (uint16_t)(28u + line * 60u), 98, 54);
     }
-    draw_settings_info(8, 148, 304, 50);
+    // The info card takes the cells after the last tile on the third line.
+    draw_settings_info((uint16_t)(8u + 103u), 148, 98 + 103, 54);
     ui_draw_key_hints(214, "move",
                       ui.settings_row >= SETTINGS_BOOT_EXPORT_ROW ? "open" : "change", "back");
 }
@@ -10022,6 +10029,8 @@ static void settings_adjust_current(int8_t dir) {
         cycle_u8(&ui_settings.sleep_enabled, SETTINGS_SLEEP_COUNT, dir);
         ui.sleep_ms = 0;
         ui.sleep_due = 0;
+    } else if (ui.settings_row == SETTINGS_ROW_USB) {
+        cycle_u8(&ui_settings.usb_mode, SETTINGS_USB_COUNT, dir); // applied by ui_usb_mode_tick()
     } else {
         (void)dir;
         changed = 0;
@@ -11380,8 +11389,36 @@ static void ui_reset_hold_tick(uint32_t elapsed_ms) {
     }
 }
 
+// Settings -> USB takes effect once the value has rested a moment, so stepping
+// through the choices does not re-enumerate the device for each one. Also
+// follows a factory reset. A busy drive defers the switch.
+enum { USB_MODE_APPLY_DELAY_MS = 1200, USB_MODE_RETRY_MS = 500 };
+static uint16_t usb_mode_wait_ms;
+static uint8_t usb_mode_wanted = 0xFFu;
+
+static void ui_usb_mode_tick(uint32_t elapsed_ms) {
+    uint8_t want = ui_settings.usb_mode;
+
+    if (want >= SETTINGS_USB_COUNT || want == usb_msc_mode()) {
+        usb_mode_wanted = 0xFFu;
+        return;
+    }
+    if (want != usb_mode_wanted) {
+        usb_mode_wanted = want;
+        usb_mode_wait_ms = USB_MODE_APPLY_DELAY_MS;
+        return;
+    }
+    if (elapsed_ms < usb_mode_wait_ms) {
+        usb_mode_wait_ms = (uint16_t)(usb_mode_wait_ms - elapsed_ms);
+        return;
+    }
+    usb_mode_wait_ms = usb_msc_apply_mode(want) ? 0u : USB_MODE_RETRY_MS;
+}
+
 void ui_tick(uint32_t elapsed_ms) {
     uint8_t rendered = 0;
+
+    ui_usb_mode_tick(elapsed_ms);
 
 
     if (keys_injected) {
