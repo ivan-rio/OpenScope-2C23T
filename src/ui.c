@@ -10198,7 +10198,7 @@ static void ui_direct_mode(uint8_t index) {
     ui_open_mode_menu_item(index);
 }
 
-static void ui_handle_menu_keys(uint32_t events) {
+static void ui_handle_menu_keys(uint32_t events, uint8_t from_panel) {
     if (ui.overlay == UI_OVERLAY_MODE_MENU) {
         if (events & KEY_MENU) {
             cycle_u8(&ui.menu_index, 4, 1);
@@ -10297,13 +10297,12 @@ static void ui_handle_menu_keys(uint32_t events) {
         ui_render();
         return;
     }
-    if (events & KEY_UP) {
-        settings_move_vertical(-1);
-        ui_render();
-        return;
-    }
-    if (events & KEY_DOWN) {
-        settings_move_vertical(1);
+    if (events & (KEY_UP | KEY_DOWN)) {
+        int8_t dir = (events & KEY_UP) ? -1 : 1;
+        // The panel reports its lower arrow as KEY_UP and its upper arrow as
+        // KEY_DOWN (see the scope handler). CDC directions are logical.
+        if (from_panel) dir = (int8_t)-dir;
+        settings_move_vertical(dir);
         ui_render();
         return;
     }
@@ -10728,7 +10727,7 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
     }
 
     if (ui.overlay == UI_OVERLAY_SETTINGS && ui.boot_export_state == BOOT_EXPORT_UI_CONFIRM) {
-        ui_handle_menu_keys(events);
+        ui_handle_menu_keys(events, from_panel);
         return;
     }
 
@@ -10815,7 +10814,7 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
     }
 
     if (ui.overlay != UI_OVERLAY_NONE) {
-        ui_handle_menu_keys(events);
+        ui_handle_menu_keys(events, from_panel);
         return;
     }
 
