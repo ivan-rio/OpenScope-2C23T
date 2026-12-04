@@ -11951,6 +11951,16 @@ uint8_t ui_remote_scope_cfg_set(const int16_t v[UI_REMOTE_CFG_FIELDS]) {
     return UI_REMOTE_OK;
 }
 
+void ui_remote_settings(uint8_t out[UI_REMOTE_SETTINGS_FIELDS]) {
+    out[0] = ui_settings.beep_level;
+    out[1] = ui_settings.brightness_level;
+    out[2] = ui_settings.startup_screen;
+    out[3] = ui_settings.sleep_enabled;
+    out[4] = ui_settings.usb_mode;
+    out[5] = 0; // language: English only
+    out[6] = 0; // scope averaging: none
+}
+
 uint8_t ui_remote_gen_wave_valid(uint8_t wave) {
     for (uint8_t i = 0; i < (uint8_t)sizeof(gen_wave_order); ++i) {
         if (gen_wave_order[i] == wave) {

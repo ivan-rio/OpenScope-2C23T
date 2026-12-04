@@ -91,6 +91,10 @@ uint8_t ui_remote_gen_set(const ui_remote_gen_t *g) {
     return g->amp_tenths_v > 33u ? UI_REMOTE_OUT_OF_RANGE : UI_REMOTE_OK;
 }
 uint8_t ui_remote_gen_wave_valid(uint8_t wave) { return wave != 1u; }
+void ui_remote_settings(uint8_t out[UI_REMOTE_SETTINGS_FIELDS]) {
+    static const uint8_t v[UI_REMOTE_SETTINGS_FIELDS] = {3, 4, 1, 2, 1, 0, 0};
+    memcpy(out, v, sizeof(v));
+}
 
 // Runs a command; returns the reply text (binary bodies included).
 static const char *run(const char *cmd, uint8_t expect_handled) {
@@ -107,6 +111,7 @@ static const char *run(const char *cmd, uint8_t expect_handled) {
 int main(void) {
     assert(!strcmp(run("*IDN?", 1), "F2C23T,OpenScope-USB-3," HW_TARGET_NAME "\n"));
     assert(!strcmp(run("STATE?", 1), "STATE,0,0,1,0\n"));
+    assert(!strcmp(run("SETTINGS?", 1), "SETTINGS,3,4,1,2,1,0,0\n"));
     assert(!strcmp(run("DMM?", 1), "DMM,1,1.234,V,1\n"));
     assert(!strcmp(run("DMM:MODE 3", 1), "OK\n") && dmm_mode_seen == 3);
     assert(!strcmp(run("DMM:MODE 99", 1), "ERR,BAD_ARG\n"));

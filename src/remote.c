@@ -435,13 +435,26 @@ static void cmd_gen_set(const char *arg) {
     }
 }
 
+// SETTINGS,<beep>,<display>,<start>,<sleep>,<usb>,<language>,<averaging>
+static void cmd_settings(void) {
+    uint8_t v[UI_REMOTE_SETTINGS_FIELDS];
+    char line[64];
+    char *p = put_str(line, "SETTINGS");
+
+    ui_remote_settings(v);
+    for (uint8_t i = 0; i < UI_REMOTE_SETTINGS_FIELDS; ++i) {
+        p = put_field(p, v[i]);
+    }
+    send_line(line, p);
+}
+
 // --- dispatcher -------------------------------------------------------------
 
 // Fork commands that this firmware does not have (yet). They get an error
 // instead of silence so the client does not wait for a timeout.
 static uint8_t unsupported(const char *cmd) {
     static const char *const names[] = {
-        "SETTINGS?", "LOG?", "DIAG?", "CAL?", "CAL:ZERO", "CAL:ZERO?",
+        "LOG?", "DIAG?", "CAL?", "CAL:ZERO", "CAL:ZERO?",
     };
     for (uint8_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         if (equals(cmd, names[i])) {
@@ -459,6 +472,8 @@ uint8_t remote_execute(const char *cmd) {
         cmd_idn();
     } else if (equals(cmd, "STATE?")) {
         cmd_state();
+    } else if (equals(cmd, "SETTINGS?")) {
+        cmd_settings();
     } else if ((arg = after(cmd, "STREAM")) != 0 && (*arg == ' ' || *arg == '?')) {
         cmd_stream(arg);
     } else if (equals(cmd, "DMM?")) {
