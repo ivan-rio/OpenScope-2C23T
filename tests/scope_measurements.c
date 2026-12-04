@@ -35,6 +35,7 @@ void scope_hw_arm(void) { ++arm_count; }
 static char tx_meta[280], tx_ch2[620];
 static unsigned tx_count;
 uint8_t usb_cdc_is_configured(void) { return 1; }
+uint8_t usb_cdc_stream_enabled(void) { return 1; }
 void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) {
     ++tx_count;
     if (tx_count == 1) {

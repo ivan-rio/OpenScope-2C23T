@@ -66,6 +66,7 @@ static unsigned factory_resets;
 void board_reboot(void) { ++reboots; }
 void settings_factory_reset(void) { ++factory_resets; }
 uint8_t usb_cdc_is_configured(void) { return 0; }
+uint8_t usb_cdc_stream_enabled(void) { return 1; }
 void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) { (void)data; (void)len; }
 void usb_cdc_send_dmm(const char *mode, const char *val, const char *unit, uint8_t valid) {
     (void)mode; (void)val; (void)unit; (void)valid;

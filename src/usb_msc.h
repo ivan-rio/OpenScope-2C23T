@@ -42,3 +42,8 @@ void USB_LP_CAN1_RX0_IRQHandler(void);
 void usb_cdc_send_bytes(const uint8_t *data, uint16_t len);
 void usb_cdc_send_dmm(const char *mode, const char *val, const char *unit, uint8_t valid);
 uint8_t usb_cdc_is_configured(void);
+// Blocking write for replies larger than the TX ring; 0 if the host stopped reading.
+uint8_t usb_cdc_write(const uint8_t *data, uint32_t len, uint16_t timeout_ms);
+// Periodic telemetry ($DMM, $SCOPE, $WAVE) on/off; back on when the port closes.
+void usb_cdc_set_stream(uint8_t on);
+uint8_t usb_cdc_stream_enabled(void);

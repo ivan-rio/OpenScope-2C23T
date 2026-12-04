@@ -2264,8 +2264,19 @@ static uint8_t cdc_tx_buf[CDC_TX_BUF_SIZE];
 static volatile uint16_t cdc_tx_head;
 static volatile uint16_t cdc_tx_tail;
 static volatile uint8_t cdc_tx_busy;
-static uint8_t cdc_rx_command[32];
+// One OUT packet at a time: the endpoint stays NAKed until the main loop has
+// taken it, so packet boundaries survive and nothing is dropped.
+static uint8_t cdc_rx_command[USB_EP3_SIZE + 1];
 static volatile uint8_t cdc_rx_pending;
+static volatile uint8_t cdc_rx_len;
+// Lines are assembled here; long commands (pc-client SCOPECFG, GEN) span packets.
+enum { CDC_LINE_SIZE = 256 };
+static char cdc_line[CDC_LINE_SIZE];
+static uint16_t cdc_line_len;
+static uint8_t cdc_line_overflow;
+// Periodic $DMM/$SCOPE/$WAVE telemetry. A host may mute it; closing the port
+// (DTR low) or a bus reset turns it back on for the next program.
+static volatile uint8_t cdc_stream_on = 1;
 
 static uint32_t cdc_pause_usb_irq(void) {
     uint32_t enabled = REG32(NVIC_ISER0) & USB_IRQ_MASK;
@@ -2603,12 +2614,33 @@ static void handle_cdc_rx_command(const char *cmd) {
     }
 }
 
+// Runs one received line. Matching is case-insensitive: every command word is
+// upper case and no argument depends on case.
+static void cdc_line_end(void) {
+    uint8_t overflow = cdc_line_overflow;
+    uint16_t n = cdc_line_len;
+
+    cdc_line_len = 0;
+    cdc_line_overflow = 0;
+    if (!n && !overflow) {
+        return;
+    }
+    cdc_line[n] = 0;
+    for (uint16_t i = 0; i < n; ++i) {
+        if (cdc_line[i] >= 'a' && cdc_line[i] <= 'z') {
+            cdc_line[i] = (char)(cdc_line[i] - 'a' + 'A');
+        }
+    }
+    handle_cdc_rx_command(cdc_line);
+}
+
 // Keep OUT NAKed until the main loop can run the command outside the IRQ.
 static void cdc_receive_command(void) {
     uint16_t len = pma_get_rx_count(3);
-    if (usb_configured && !cdc_rx_pending && len && len < sizeof(cdc_rx_command)) {
+    if (usb_configured && !cdc_rx_pending && len && len <= USB_EP3_SIZE) {
         pma_read(USB_EP3_RX, cdc_rx_command, len);
         cdc_rx_command[len] = 0;
+        cdc_rx_len = (uint8_t)len;
         cdc_rx_pending = 1;
     }
     ep_clear_rx_ctr(3);
@@ -2620,16 +2652,35 @@ static void cdc_poll_command(void) {
         return;
     }
     uint8_t command[sizeof(cdc_rx_command)];
+    uint8_t len = 0;
     uint32_t irq = cdc_pause_usb_irq();
     uint8_t pending = cdc_rx_pending && usb_configured;
     if (pending) {
-        buf_copy(command, cdc_rx_command, sizeof(command));
+        len = cdc_rx_len;
+        buf_copy(command, cdc_rx_command, len);
         cdc_rx_pending = 0;
         ep_set_rx_stat(3, USB_STAT_VALID);
     }
     cdc_restore_usb_irq(irq);
-    if (pending) {
-        handle_cdc_rx_command((const char *)command);
+    if (!pending) {
+        cdc_line_len = 0;
+        cdc_line_overflow = 0;
+        return;
+    }
+    // A line ends at CR or LF. A short packet also ends one, so a host that
+    // writes a bare command with no line ending in one go still gets it run.
+    for (uint8_t i = 0; i < len; ++i) {
+        char c = (char)command[i];
+        if (c == '\r' || c == '\n') {
+            cdc_line_end();
+        } else if (cdc_line_len < CDC_LINE_SIZE - 1u) {
+            cdc_line[cdc_line_len++] = c;
+        } else {
+            cdc_line_overflow = 1;
+        }
+    }
+    if (len < USB_EP3_SIZE) {
+        cdc_line_end();
     }
 }
 
@@ -2676,7 +2727,48 @@ void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) {
     cdc_restore_usb_irq(irq);
 }
 
+// Queues all of len bytes, waiting while the ring is full. Gives up when the
+// host has read nothing for timeout_ms or the link is gone. For replies that
+// are larger than the ring (screen and capture dumps); runs in the main loop.
+uint8_t usb_cdc_write(const uint8_t *data, uint32_t len, uint16_t timeout_ms) {
+    uint32_t last_progress = board_millis();
+
+    while (len) {
+        if (!usb_cdc_is_configured()) {
+            return 0;
+        }
+        uint32_t irq = cdc_pause_usb_irq();
+        uint16_t free_bytes = (uint16_t)((cdc_tx_tail - cdc_tx_head - 1u) & (CDC_TX_BUF_SIZE - 1u));
+        uint16_t n = len < free_bytes ? (uint16_t)len : free_bytes;
+        for (uint16_t i = 0; i < n; ++i) {
+            cdc_tx_buf[cdc_tx_head] = data[i];
+            cdc_tx_head = (uint16_t)((cdc_tx_head + 1u) % CDC_TX_BUF_SIZE);
+        }
+        cdc_pump_tx();
+        cdc_restore_usb_irq(irq);
+        if (n) {
+            data += n;
+            len -= n;
+            last_progress = board_millis();
+        } else if ((uint32_t)(board_millis() - last_progress) >= timeout_ms) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void usb_cdc_set_stream(uint8_t on) {
+    cdc_stream_on = on ? 1u : 0u;
+}
+
+uint8_t usb_cdc_stream_enabled(void) {
+    return cdc_stream_on;
+}
+
 void usb_cdc_send_dmm(const char *mode, const char *val, const char *unit, uint8_t valid) {
+    if (!cdc_stream_on) {
+        return;
+    }
     char buf[64];
     uint16_t pos = 0;
     const char *prefix = "$DMM,";
@@ -2728,6 +2820,9 @@ static void usb_handle_setup(const uint8_t *setup) {
             static const uint8_t line_coding[7] = { 0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08 };
             ep0_send(line_coding, 7, len);
         } else if (req == 0x22 || req == 0x23) {
+            if (req == 0x22 && !(value & 1u)) {
+                cdc_stream_on = 1; // port closed: the next program gets the stream
+            }
             ep0_send_zlp();
         } else {
             ep0_stall();
@@ -2883,6 +2978,7 @@ static void usb_reset_core(void) {
     cdc_tx_tail = 0;
     cdc_tx_busy = 0;
     cdc_rx_pending = 0;
+    cdc_stream_on = 1;
 }
 
 void usb_msc_init(void) {

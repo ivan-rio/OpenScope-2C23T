@@ -11232,7 +11232,7 @@ void ui_scope_bench_raw(uint8_t ch) {
 
 static void scope_stream_telemetry(uint32_t elapsed_ms) {
     static uint32_t scope_stream_acc_ms = 0;
-    if (!usb_cdc_is_configured() || ui.mode != UI_MODE_SCOPE) {
+    if (!usb_cdc_is_configured() || !usb_cdc_stream_enabled() || ui.mode != UI_MODE_SCOPE) {
         scope_stream_acc_ms = 0;
         return;
     }
